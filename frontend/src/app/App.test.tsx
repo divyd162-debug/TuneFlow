@@ -1,12 +1,24 @@
 import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "@/app/App";
 
 describe("App shell smoke test", () => {
-  it("renders the TuneFlow foundation shell without crashing", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("renders the TuneFlow foundation shell without crashing", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ featured_albums: [], recent_tracks: [], genres: [] }),
+      })
+    );
+
     render(<App />);
-    expect(screen.getByRole("heading", { name: /welcome to tuneflow/i })).toBeInTheDocument();
     expect(screen.getByRole("navigation", { name: /primary navigation/i })).toBeInTheDocument();
     expect(screen.getByText(/tuneflow player shell/i)).toBeInTheDocument();
+    expect(await screen.findByText(/no published music yet/i)).toBeInTheDocument();
   });
 });

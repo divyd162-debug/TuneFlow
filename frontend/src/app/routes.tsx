@@ -1,19 +1,8 @@
 import { Route, Routes } from "react-router-dom";
 import { AppShell } from "@/app/AppShell";
-
-function FoundationHomePage() {
-  return (
-    <section className="mx-auto max-w-3xl space-y-4">
-      <h1 className="text-3xl font-bold tracking-tight text-zinc-50">
-        Welcome to TuneFlow
-      </h1>
-      <p className="text-zinc-400">
-        Application shell initialized for Milestone M0. Catalog browsing, persistent
-        audio playback, search, and playlists will be added in upcoming milestones.
-      </p>
-    </section>
-  );
-}
+import { AlbumPage } from "@/features/catalog/AlbumPage";
+import { ArtistPage } from "@/features/catalog/ArtistPage";
+import { HomePage } from "@/features/home/HomePage";
 
 function PlaceholderRoute({ title }: { title: string }) {
   return (
@@ -28,7 +17,9 @@ export function AppRoutes() {
   return (
     <Routes>
       <Route element={<AppShell />}>
-        <Route path="/" element={<FoundationHomePage />} />
+        <Route path="/" element={<HomePage />} />
+        <Route path="/album/:albumId" element={<AlbumPage />} />
+        <Route path="/artist/:artistId" element={<ArtistPage />} />
         <Route path="/search" element={<PlaceholderRoute title="Search" />} />
         <Route path="/library" element={<PlaceholderRoute title="Your Library" />} />
         <Route path="*" element={<PlaceholderRoute title="Page Not Found" />} />
