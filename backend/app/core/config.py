@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     frontend_origin: str = "http://localhost:5173"
     trusted_proxy_ips: list[str] = ["127.0.0.1", "::1"]
 
-    database_url: str = "postgresql+psycopg://tuneflow:tuneflow_dev@localhost:5432/tuneflow"
+    database_url: str = "postgresql+psycopg://tuneflow:tuneflow_dev@localhost:5433/tuneflow"
     db_ready_timeout_seconds: float = 2.0
 
     log_level: str = "INFO"

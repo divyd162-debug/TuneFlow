@@ -31,6 +31,7 @@ cp .env.example .env
 ```bash
 docker compose up -d
 ```
+*(Maps host port `5433` -> container port `5432` by default to avoid conflicts with an existing local PostgreSQL on `5432`. Inter-container Docker services connect to `postgres:5432`.)*
 
 ### 3. Backend Setup & Run
 ```bash
