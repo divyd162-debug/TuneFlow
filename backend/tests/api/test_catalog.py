@@ -10,8 +10,8 @@ async def test_seed_is_idempotent_and_public_endpoints_exclude_drafts(
     db_session: AsyncSession,
     db_client: httpx.AsyncClient,
 ) -> None:
-    await seed_catalog(db_session)
-    await seed_catalog(db_session)
+    await seed_catalog(db_session, verify_media=False)
+    await seed_catalog(db_session, verify_media=False)
 
     home_resp = await db_client.get("/api/v1/home")
     assert home_resp.status_code == 200
@@ -53,7 +53,7 @@ async def test_multi_artist_album_and_featured_track_serialization(
     db_session: AsyncSession,
     db_client: httpx.AsyncClient,
 ) -> None:
-    await seed_catalog(db_session)
+    await seed_catalog(db_session, verify_media=False)
 
     # Collaborative EP has 2 ordered primary artists.
     collab_resp = await db_client.get(f"/api/v1/albums/{_id('album:midnight-frequencies')}")
@@ -74,7 +74,7 @@ async def test_catalog_pagination_and_validation(
     db_session: AsyncSession,
     db_client: httpx.AsyncClient,
 ) -> None:
-    await seed_catalog(db_session)
+    await seed_catalog(db_session, verify_media=False)
 
     page2 = await db_client.get("/api/v1/tracks?page=2&page_size=5")
     assert page2.status_code == 200

@@ -1,0 +1,146 @@
+import asyncio
+from types import SimpleNamespace
+
+from starlette.datastructures import Headers
+
+from app.core.rate_limit import SlidingWindowRateLimiter, resolve_client_ip
+
+
+def _make_request(
+    peer_host: str | None,
+    headers: list[tuple[str, str]] | None = None,
+) -> SimpleNamespace:
+    raw_headers = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in (headers or [])]
+    return SimpleNamespace(
+        client=SimpleNamespace(host=peer_host) if peer_host is not None else None,
+        headers=Headers(raw=raw_headers),
+    )
+
+
+def test_resolve_client_ip_direct_and_spoof_resistance() -> None:
+    trusted = ["127.0.0.1", "10.0.0.0/8"]
+
+    # Direct untrusted client: no forwarding headers
+    req = _make_request("198.51.100.10")
+    assert resolve_client_ip(req, trusted) == "198.51.100.10"  # type: ignore[arg-type]
+
+    # Untrusted peer sending spoofed X-Forwarded-For and Forwarded: must be ignored
+    spoofed = _make_request(
+        "198.51.100.10",
+        [
+            ("X-Forwarded-For", "203.0.113.55"),
+            ("Forwarded", "for=203.0.113.55"),
+        ],
+    )
+    assert resolve_client_ip(spoofed, trusted) == "198.51.100.10"  # type: ignore[arg-type]
+
+
+def test_resolve_client_ip_trusted_proxies_right_to_left() -> None:
+    trusted = ["127.0.0.1", "10.0.0.0/8"]
+
+    # Single trusted proxy
+    one_proxy = _make_request(
+        "127.0.0.1",
+        [("X-Forwarded-For", "203.0.113.9")],
+    )
+    assert resolve_client_ip(one_proxy, trusted) == "203.0.113.9"  # type: ignore[arg-type]
+
+    # Multiple trusted proxies + attacker-injected leftmost IP:
+    # Right-to-left skips 10.0.0.5 (trusted) and selects 203.0.113.9 (first untrusted).
+    multi_proxy = _make_request(
+        "127.0.0.1",
+        [("X-Forwarded-For", "198.51.100.77, 203.0.113.9, 10.0.0.5")],
+    )
+    assert resolve_client_ip(multi_proxy, trusted) == "203.0.113.9"  # type: ignore[arg-type]
+
+    # RFC 7239 Forwarded with IPv6 brackets and port
+    fwd_v6 = _make_request(
+        "127.0.0.1",
+        [("Forwarded", 'for="[2001:db8::1]:4711";proto=https, for=10.1.2.3')],
+    )
+    assert resolve_client_ip(fwd_v6, trusted) == "2001:db8::1"  # type: ignore[arg-type]
+
+    # All-trusted chain falls back to peer_ip
+    all_trusted = _make_request(
+        "127.0.0.1",
+        [("X-Forwarded-For", "10.0.0.1, 10.0.0.2")],
+    )
+    assert resolve_client_ip(all_trusted, trusted) == "127.0.0.1"  # type: ignore[arg-type]
+
+
+def test_resolve_client_ip_malformed_and_conflicting_headers() -> None:
+    trusted = ["127.0.0.1"]
+
+    malformed_xff = _make_request(
+        "127.0.0.1",
+        [("X-Forwarded-For", "203.0.113.9, not-an-ip")],
+    )
+    assert resolve_client_ip(malformed_xff, trusted) == "127.0.0.1"  # type: ignore[arg-type]
+
+    malformed_fwd = _make_request(
+        "127.0.0.1",
+        [("Forwarded", "for=_obfuscated")],
+    )
+    assert resolve_client_ip(malformed_fwd, trusted) == "127.0.0.1"  # type: ignore[arg-type]
+
+    conflicting = _make_request(
+        "127.0.0.1",
+        [
+            ("X-Forwarded-For", "203.0.113.9"),
+            ("Forwarded", "for=198.51.100.44"),
+        ],
+    )
+    assert resolve_client_ip(conflicting, trusted) == "127.0.0.1"  # type: ignore[arg-type]
+
+    matching = _make_request(
+        "127.0.0.1",
+        [
+            ("X-Forwarded-For", "203.0.113.9"),
+            ("Forwarded", "for=203.0.113.9"),
+        ],
+    )
+    assert resolve_client_ip(matching, trusted) == "203.0.113.9"  # type: ignore[arg-type]
+
+
+async def test_sliding_window_expiration_retry_after_and_cleanup() -> None:
+    now = 100.0
+
+    def fake_clock() -> float:
+        return now
+
+    limiter = SlidingWindowRateLimiter(
+        max_requests=3,
+        window_seconds=60,
+        clock=fake_clock,
+        prune_every=2,
+    )
+
+    assert (await limiter.check("1.2.3.4")).allowed is True
+    now = 110.0
+    assert (await limiter.check("1.2.3.4")).allowed is True
+    now = 120.0
+    assert (await limiter.check("1.2.3.4")).allowed is True
+
+    # 4th request at t=120s is blocked; oldest entry at t=100s expires at t=160s -> Retry-After=40
+    blocked = await limiter.check("1.2.3.4")
+    assert blocked.allowed is False
+    assert blocked.retry_after_seconds == 40
+
+    # Advance past t=160s -> oldest entry expires, request succeeds
+    now = 160.1
+    assert (await limiter.check("1.2.3.4")).allowed is True
+
+    # Advance well past window and trigger pruning from another IP -> stale bucket removed
+    now = 300.0
+    await limiter.check("5.6.7.8")
+    await limiter.check("5.6.7.8")
+    assert limiter.active_bucket_count == 1
+
+
+async def test_sliding_window_concurrent_burst_enforces_exact_limit() -> None:
+    limiter = SlidingWindowRateLimiter(max_requests=5, window_seconds=60)
+    results = await asyncio.gather(*(limiter.check("203.0.113.1") for _ in range(12)))
+    allowed_count = sum(1 for r in results if r.allowed)
+    blocked_count = sum(1 for r in results if not r.allowed)
+    assert allowed_count == 5
+    assert blocked_count == 7

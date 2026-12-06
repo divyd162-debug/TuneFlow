@@ -94,7 +94,7 @@ export function HomePage() {
         </h2>
         <div className="divide-y divide-zinc-800/60 rounded-xl border border-zinc-800/80 bg-zinc-900/30 p-2">
           {tracks.map((track) => (
-            <TrackRow key={track.id} track={track} />
+            <TrackRow key={track.id} track={track} queue={tracks} />
           ))}
         </div>
       </section>

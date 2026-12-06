@@ -1,8 +1,12 @@
+import logging
+import secrets
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger(__name__)
 
 
 class Settings(BaseSettings):
@@ -25,6 +29,12 @@ class Settings(BaseSettings):
 
     log_level: str = "INFO"
 
+    media_backend: Literal["local"] = "local"
+    local_media_root: str = "./data/media"
+    media_url_ttl_seconds: int = 600
+    media_signing_secret: str = ""
+    playback_rate_limit_per_minute: int = 30
+
     @field_validator("trusted_proxy_ips", mode="before")
     @classmethod
     def parse_trusted_proxies(cls, value: str | list[str]) -> list[str]:
@@ -40,6 +50,23 @@ class Settings(BaseSettings):
         if value.startswith("postgresql://"):
             return value.replace("postgresql://", "postgresql+psycopg://", 1)
         return value
+
+    @model_validator(mode="after")
+    def validate_media_signing_secret(self) -> "Settings":
+        """Require a >=32-byte MEDIA_SIGNING_SECRET in production; ephemeral in dev/test."""
+        self.media_signing_secret = self.media_signing_secret.strip()
+        if self.app_env == "production":
+            if len(self.media_signing_secret.encode("utf-8")) < 32:
+                raise ValueError(
+                    "MEDIA_SIGNING_SECRET must be configured and at least 32 bytes in production"
+                )
+        elif not self.media_signing_secret:
+            self.media_signing_secret = secrets.token_urlsafe(32)
+            logger.warning(
+                "MEDIA_SIGNING_SECRET is unset; generated ephemeral per-process secret for %s",
+                self.app_env,
+            )
+        return self
 
 
 @lru_cache(maxsize=1)

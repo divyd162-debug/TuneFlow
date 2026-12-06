@@ -18,7 +18,7 @@ describe("App shell smoke test", () => {
 
     render(<App />);
     expect(screen.getByRole("navigation", { name: /primary navigation/i })).toBeInTheDocument();
-    expect(screen.getByText(/tuneflow player shell/i)).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: /music player/i })).toBeInTheDocument();
     expect(await screen.findByText(/no published music yet/i)).toBeInTheDocument();
   });
 });

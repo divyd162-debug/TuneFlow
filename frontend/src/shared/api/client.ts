@@ -23,13 +23,7 @@ export class ApiClientError extends Error {
   }
 }
 
-export async function apiGet<T>(path: string): Promise<T> {
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    method: "GET",
-    headers: { Accept: "application/json" },
-    credentials: "include",
-  });
-
+async function parseResponse<T>(response: Response): Promise<T> {
   if (!response.ok) {
     try {
       const payload = (await response.json()) as Partial<ApiErrorBody>;
@@ -54,4 +48,31 @@ export async function apiGet<T>(path: string): Promise<T> {
   }
 
   return (await response.json()) as T;
+}
+
+export async function apiGet<T>(path: string): Promise<T> {
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    credentials: "include",
+  });
+  return parseResponse<T>(response);
+}
+
+export async function apiPost<T>(
+  path: string,
+  body: unknown = {},
+  signal?: AbortSignal
+): Promise<T> {
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+    },
+    credentials: "include",
+    body: JSON.stringify(body),
+    signal,
+  });
+  return parseResponse<T>(response);
 }

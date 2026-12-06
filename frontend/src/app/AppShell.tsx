@@ -1,6 +1,7 @@
 import { Disc3, Home, Library, Search } from "lucide-react";
 import { NavLink, Outlet } from "react-router-dom";
 import { ErrorBoundary } from "@/app/ErrorBoundary";
+import { PlayerBar } from "@/features/player/PlayerBar";
 import { cn } from "@/shared/lib/utils";
 
 const navItems = [
@@ -64,12 +65,9 @@ export function AppShell() {
 
       <footer
         aria-label="Player shell"
-        className="border-t border-zinc-800/80 bg-zinc-900/90 px-6 py-3 text-xs text-zinc-400"
+        className="sticky bottom-0 z-20 border-t border-zinc-800/80 bg-zinc-900/95 px-6 py-3 backdrop-blur"
       >
-        <div className="flex items-center justify-between">
-          <span>TuneFlow Player Shell (Audio engine connects in M2)</span>
-          <span className="rounded bg-zinc-800 px-2 py-0.5 text-zinc-300">M0 Foundation</span>
-        </div>
+        <PlayerBar />
       </footer>
     </div>
   );

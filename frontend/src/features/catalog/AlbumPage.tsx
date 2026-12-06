@@ -1,12 +1,15 @@
-import { Disc3 } from "lucide-react";
+import { Disc3, Play } from "lucide-react";
 import { Link, useParams } from "react-router-dom";
 import { TrackRow } from "@/features/catalog/TrackRow";
 import { useAlbumQuery } from "@/shared/api/catalog";
+import { Button } from "@/shared/ui/Button";
 import { EmptyState, ErrorState, Skeleton } from "@/shared/ui/States";
+import { usePlayerStore } from "@/stores/playerStore";
 
 export function AlbumPage() {
   const { albumId } = useParams<{ albumId: string }>();
   const { data: album, isLoading, isError, error, refetch } = useAlbumQuery(albumId);
+  const playTrack = usePlayerStore((s) => s.playTrack);
 
   if (isLoading) {
     return (
@@ -75,6 +78,19 @@ export function AlbumPage() {
               <span className="ml-2 text-zinc-500">• {album.release_date}</span>
             ) : null}
           </p>
+          {album.tracks.length > 0 ? (
+            <div className="pt-2">
+              <Button
+                type="button"
+                onClick={() => playTrack(album.tracks[0], album.tracks)}
+                aria-label={`Play album ${album.title}`}
+                className="gap-2"
+              >
+                <Play className="h-4 w-4" aria-hidden="true" />
+                Play Album
+              </Button>
+            </div>
+          ) : null}
         </div>
       </header>
 
@@ -90,7 +106,7 @@ export function AlbumPage() {
         ) : (
           <div className="divide-y divide-zinc-800/60 rounded-xl border border-zinc-800/80 bg-zinc-900/30 p-2">
             {album.tracks.map((track) => (
-              <TrackRow key={track.id} track={track} showAlbum={false} />
+              <TrackRow key={track.id} track={track} showAlbum={false} queue={album.tracks} />
             ))}
           </div>
         )}

@@ -1,10 +1,14 @@
 import asyncio
+import shutil
 import uuid
+from collections.abc import Callable
 from datetime import date
+from pathlib import Path
 
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.core.database import async_session_factory, engine
 from app.models.catalog import (
     Album,
@@ -15,16 +19,69 @@ from app.models.catalog import (
     TrackArtist,
     TrackGenre,
 )
+from scripts.generate_demo_audio import DEMO_TRACK_SPECS, verify_mp3_file
 
 SEED_NAMESPACE = uuid.UUID("a3f7d8c2-9b14-4d6e-8c1a-0e5f2b4a1100")
+
+MetadataInspector = Callable[[Path], tuple[int, int]]
 
 
 def _id(key: str) -> uuid.UUID:
     return uuid.uuid5(SEED_NAMESPACE, key)
 
 
-async def seed_catalog(session: AsyncSession) -> None:
+def verify_demo_media_files(
+    media_root: Path,
+    metadata_inspector: MetadataInspector | None = None,
+) -> dict[str, tuple[int, int]]:
+    """Verify every required demo MP3 exists, is non-empty/readable, and extract metadata.
+
+    Returns a mapping of `audio_key -> (duration_ms, size_bytes)`.
+    Raises RuntimeError before any database writes if any file is missing or invalid.
+    """
+    inspector = metadata_inspector
+    if inspector is None:
+        ffprobe_bin = shutil.which("ffprobe")
+        if not ffprobe_bin:
+            raise RuntimeError(
+                "ffprobe is required to verify demo MP3 metadata before seeding. "
+                "Install FFmpeg and run `python -m scripts.generate_demo_audio` first."
+            )
+
+        def _ffprobe_inspect(path: Path) -> tuple[int, int]:
+            return verify_mp3_file(path, ffprobe_bin)
+
+        inspector = _ffprobe_inspect
+
+    resolved_root = media_root.resolve()
+    metadata: dict[str, tuple[int, int]] = {}
+    for spec in DEMO_TRACK_SPECS:
+        file_path = resolved_root / spec.audio_key
+        if not file_path.exists() or not file_path.is_file():
+            raise RuntimeError(f"Required demo audio file is missing: {spec.audio_key}")
+        with file_path.open("rb") as handle:
+            if not handle.read(1):
+                raise RuntimeError(f"Required demo audio file is empty: {spec.audio_key}")
+        duration_ms, size_bytes = inspector(file_path)
+        if duration_ms <= 0 or size_bytes <= 0:
+            raise RuntimeError(f"Invalid audio metadata for {spec.audio_key}")
+        metadata[spec.audio_key] = (duration_ms, size_bytes)
+
+    return metadata
+
+
+async def seed_catalog(
+    session: AsyncSession,
+    *,
+    media_root: Path | None = None,
+    verify_media: bool = True,
+    metadata_inspector: MetadataInspector | None = None,
+) -> None:
     """Populate deterministic, idempotent license-cleared demo catalog data."""
+    verified_media: dict[str, tuple[int, int]] = {}
+    if verify_media:
+        root = media_root or Path(get_settings().local_media_root)
+        verified_media = verify_demo_media_files(root, metadata_inspector=metadata_inspector)
     genres_data = [
         {"id": _id("genre:electronic"), "name": "Electronic", "slug": "electronic"},
         {"id": _id("genre:ambient"), "name": "Ambient", "slug": "ambient"},
@@ -275,7 +332,26 @@ async def seed_catalog(session: AsyncSession) -> None:
             "attribution": None,
         },
     ]
-    await session.execute(pg_insert(Track).values(tracks_data).on_conflict_do_nothing())
+    for track in tracks_data:
+        audio_key = track["audio_key"]
+        if isinstance(audio_key, str) and audio_key in verified_media:
+            duration_ms, size_bytes = verified_media[audio_key]
+            track["duration_ms"] = duration_ms
+            track["size_bytes"] = size_bytes
+            track["content_type"] = "audio/mpeg"
+
+    track_insert = pg_insert(Track).values(tracks_data)
+    await session.execute(
+        track_insert.on_conflict_do_update(
+            index_elements=[Track.id],
+            set_={
+                "audio_key": track_insert.excluded.audio_key,
+                "content_type": track_insert.excluded.content_type,
+                "size_bytes": track_insert.excluded.size_bytes,
+                "duration_ms": track_insert.excluded.duration_ms,
+            },
+        )
+    )
 
     track_artists_data = [
         {
