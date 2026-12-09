@@ -91,6 +91,11 @@ def _map_artist_summary(artist: Artist) -> ArtistSummary:
     )
 
 
+map_album_summary = _map_album_summary
+map_track_summary = _map_track_summary
+map_artist_summary = _map_artist_summary
+
+
 class CatalogService:
     """Application service for public catalog browsing."""
 

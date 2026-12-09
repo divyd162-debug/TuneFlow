@@ -19,6 +19,11 @@ from app.models.catalog import (
     TrackArtist,
     TrackGenre,
 )
+from app.modules.search.indexer import (
+    recompute_albums_search_vectors,
+    recompute_artists_search_vectors,
+    recompute_tracks_search_vectors,
+)
 from scripts.generate_demo_audio import DEMO_TRACK_SPECS, verify_mp3_file
 
 SEED_NAMESPACE = uuid.UUID("a3f7d8c2-9b14-4d6e-8c1a-0e5f2b4a1100")
@@ -454,6 +459,16 @@ async def seed_catalog(
         {"track_id": _id("track:8"), "genre_id": _id("genre:indie")},
     ]
     await session.execute(pg_insert(TrackGenre).values(track_genres_data).on_conflict_do_nothing())
+
+    await recompute_artists_search_vectors(
+        session, [item["id"] for item in artists_data if isinstance(item["id"], uuid.UUID)]
+    )
+    await recompute_albums_search_vectors(
+        session, [item["id"] for item in albums_data if isinstance(item["id"], uuid.UUID)]
+    )
+    await recompute_tracks_search_vectors(
+        session, [item["id"] for item in tracks_data if isinstance(item["id"], uuid.UUID)]
+    )
     await session.commit()
 
 

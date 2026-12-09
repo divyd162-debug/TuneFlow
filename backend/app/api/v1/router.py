@@ -4,9 +4,11 @@ from app.api.v1.health import router as health_router
 from app.modules.catalog.router import router as catalog_router
 from app.modules.media.router import router as media_router
 from app.modules.playback.router import router as playback_router
+from app.modules.search.router import router as search_router
 
 api_v1_router = APIRouter()
 api_v1_router.include_router(health_router)
 api_v1_router.include_router(catalog_router)
 api_v1_router.include_router(media_router)
 api_v1_router.include_router(playback_router)
+api_v1_router.include_router(search_router)

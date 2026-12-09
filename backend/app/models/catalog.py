@@ -1,5 +1,6 @@
 import uuid
 from datetime import date, datetime
+from typing import Any
 
 from sqlalchemy import (
     BigInteger,
@@ -13,8 +14,10 @@ from sqlalchemy import (
     String,
     Text,
     func,
+    literal_column,
+    text,
 )
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import TSVECTOR, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -24,12 +27,25 @@ class Artist(Base):
     """Music artist or creator."""
 
     __tablename__ = "artists"
-    __table_args__ = (Index("ix_artists_name", "name"),)
+    __table_args__ = (
+        Index("ix_artists_name", "name"),
+        Index("ix_artists_search_vector", "search_vector", postgresql_using="gin"),
+        Index(
+            "ix_artists_name_lower_prefix",
+            func.lower(literal_column("name")).label("lower_name"),
+            postgresql_ops={"lower_name": "text_pattern_ops"},
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     bio: Mapped[str | None] = mapped_column(Text, nullable=True)
     image_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    search_vector: Mapped[Any] = mapped_column(
+        TSVECTOR,
+        nullable=False,
+        server_default=text("''::tsvector"),
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -48,6 +64,12 @@ class Album(Base):
     __table_args__ = (
         CheckConstraint("album_type IN ('album', 'single', 'ep')", name="album_type_valid"),
         Index("ix_albums_title", "title"),
+        Index("ix_albums_search_vector", "search_vector", postgresql_using="gin"),
+        Index(
+            "ix_albums_title_lower_prefix",
+            func.lower(literal_column("title")).label("lower_title"),
+            postgresql_ops={"lower_title": "text_pattern_ops"},
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -55,6 +77,11 @@ class Album(Base):
     release_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     cover_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     album_type: Mapped[str] = mapped_column(String(20), nullable=False, server_default="album")
+    search_vector: Mapped[Any] = mapped_column(
+        TSVECTOR,
+        nullable=False,
+        server_default=text("''::tsvector"),
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -126,6 +153,12 @@ class Track(Base):
         ),
         Index("ix_tracks_status", "status"),
         Index("ix_tracks_album_id", "album_id"),
+        Index("ix_tracks_search_vector", "search_vector", postgresql_using="gin"),
+        Index(
+            "ix_tracks_title_lower_prefix",
+            func.lower(literal_column("title")).label("lower_title"),
+            postgresql_ops={"lower_title": "text_pattern_ops"},
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -147,6 +180,11 @@ class Track(Base):
     license_name: Mapped[str | None] = mapped_column(String(150), nullable=True)
     license_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     attribution: Mapped[str | None] = mapped_column(Text, nullable=True)
+    search_vector: Mapped[Any] = mapped_column(
+        TSVECTOR,
+        nullable=False,
+        server_default=text("''::tsvector"),
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

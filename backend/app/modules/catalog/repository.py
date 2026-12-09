@@ -15,7 +15,7 @@ from app.models.catalog import (
 )
 
 
-def _album_has_published_track() -> ColumnElement[bool]:
+def album_has_published_track() -> ColumnElement[bool]:
     """Return an EXISTS clause ensuring an album has at least one published track."""
     return exists(
         select(Track.id).where(
@@ -25,7 +25,7 @@ def _album_has_published_track() -> ColumnElement[bool]:
     )
 
 
-def _artist_has_published_track() -> ColumnElement[bool]:
+def artist_has_published_track() -> ColumnElement[bool]:
     """Return an EXISTS clause ensuring an artist is credited on >= 1 published track."""
     via_track = exists(
         select(TrackArtist.track_id)
@@ -44,6 +44,10 @@ def _artist_has_published_track() -> ColumnElement[bool]:
         )
     )
     return or_(via_track, via_album)
+
+
+_album_has_published_track = album_has_published_track
+_artist_has_published_track = artist_has_published_track
 
 
 class CatalogRepository:
