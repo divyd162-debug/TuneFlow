@@ -3,6 +3,7 @@ import { AppShell } from "@/app/AppShell";
 import { AlbumPage } from "@/features/catalog/AlbumPage";
 import { ArtistPage } from "@/features/catalog/ArtistPage";
 import { HomePage } from "@/features/home/HomePage";
+import { SearchPage } from "@/features/search/SearchPage";
 
 function PlaceholderRoute({ title }: { title: string }) {
   return (
@@ -20,7 +21,7 @@ export function AppRoutes() {
         <Route path="/" element={<HomePage />} />
         <Route path="/album/:albumId" element={<AlbumPage />} />
         <Route path="/artist/:artistId" element={<ArtistPage />} />
-        <Route path="/search" element={<PlaceholderRoute title="Search" />} />
+        <Route path="/search" element={<SearchPage />} />
         <Route path="/library" element={<PlaceholderRoute title="Your Library" />} />
         <Route path="*" element={<PlaceholderRoute title="Page Not Found" />} />
       </Route>

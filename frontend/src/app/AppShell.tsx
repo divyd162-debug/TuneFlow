@@ -49,10 +49,30 @@ export function AppShell() {
 
         <div className="flex flex-1 flex-col overflow-y-auto">
           <header className="flex items-center justify-between border-b border-zinc-800/80 px-6 py-4 md:hidden">
-            <div className="flex items-center gap-2">
+            <NavLink
+              to="/"
+              end
+              className="flex items-center gap-2 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+            >
               <Disc3 className="h-5 w-5 text-emerald-400" aria-hidden="true" />
               <span className="font-bold text-zinc-50">TuneFlow</span>
-            </div>
+            </NavLink>
+
+            <NavLink
+              to="/search"
+              aria-label="Search"
+              className={({ isActive }) =>
+                cn(
+                  "flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400",
+                  isActive
+                    ? "bg-zinc-800 text-emerald-400"
+                    : "text-zinc-400 hover:bg-zinc-800/50 hover:text-zinc-100"
+                )
+              }
+            >
+              <Search className="h-4 w-4" aria-hidden="true" />
+              <span>Search</span>
+            </NavLink>
           </header>
 
           <main className="flex-1 p-6">
