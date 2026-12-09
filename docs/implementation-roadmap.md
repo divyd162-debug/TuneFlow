@@ -1,8 +1,7 @@
 # TuneFlow — Milestone Implementation Roadmap
 
-**Phase:** Planning  
-**Status:** Proposed (Awaiting Approval)  
-**Source of Truth:** [TuneFlow_Technical_Blueprint.md](file:///Users/divyadesai/Desktop/TuneFlow/docs/TuneFlow_Technical_Blueprint.md)
+**Phase:** Active Implementation (M0–M3 Complete Locally; M4–M8 Planned)
+**Source of Truth:** [TuneFlow_Technical_Blueprint.md](TuneFlow_Technical_Blueprint.md)
 
 ---
 
@@ -103,26 +102,21 @@ Build strictly one milestone at a time. Each milestone ends with passing tests, 
 
 ---
 
-### Milestone M3 — PostgreSQL Full-Text Search
+### Milestone M3 — PostgreSQL Full-Text Search *(Implemented & Verified Locally)*
 - **Objective:** Enable fast, ranked, paginated search across published tracks, albums, and artists with transactional index consistency.
 - **Scope:**
-  - Add `search_vector` (`TSVECTOR`) + GIN index on `tracks` (and indexed titles/names on `albums`, `artists`) via Alembic migration.
-  - Implement application-layer transactional search indexer helper (`recompute_track_search_vectors`) + CLI backfill script so `tracks.search_vector` is refreshed atomically within the same DB transaction whenever: (a) track title changes, (b) album title changes, (c) artist name changes, or (d) `track_artists`/`album_artists` relationships change.
-  - Implement `search` module with `GET /api/v1/search?q=...&page=1&page_size=20` returning grouped/ranked results (exact match > prefix match > FTS rank).
-  - Build frontend `/search` page with debounced input (300ms), URL query sync (`?q=`), loading/empty/no-results/error states, and pagination.
+  - Added weighted `search_vector` (`TSVECTOR`, `'simple'` config) + `GIN` indexes and functional `lower(...)` `text_pattern_ops` prefix indexes across `artists`, `albums`, and `tracks` via Alembic migration `0002_search_vectors.py`.
+  - Implemented application-layer transactional search indexer (`backend/app/modules/search/indexer.py`) with `recompute_*` and `sync_after_{track,album,artist,genre}_change` helpers + idempotent CLI backfill (`python -m scripts.reindex_search`) + `scripts/seed.py` integration.
+  - Implemented `search` module (`query.py`, `schemas.py`, `repository.py`, `service.py`, `router.py`) exposing `GET /api/v1/search?q=...&type=all|tracks|albums|artists&page=1&page_size=20` with 4-tier relevance ranking (Exact > Prefix > Metadata `ts_filter` > General FTS `ts_rank_cd`).
+  - Built frontend `/search` experience (`SearchPage.tsx`, `ArtistCard.tsx`, `shared/api/search.ts`) with 300ms debounced input, URL sync, category tabs with keyboard navigation, loading/empty/no-results/error-retry states, pagination, mobile header Search nav (`AppShell.tsx`), and preserved persistent `<audio>` playback.
 - **Files / Modules Affected:**
-  - `backend/alembic/versions/0002_search_vectors.py`, `backend/app/modules/search/*`, `backend/app/modules/catalog/*` (indexer hook)
-  - `frontend/src/features/search/*`
-- **Dependencies:** M1.
-- **Acceptance Criteria:**
-  - Exact track title, artist name, and album title queries return relevant published results.
-  - Updating a track title, album title, artist name, or artist-track link immediately reflects in subsequent search queries without manual reindexing.
-  - Draft/archived content never appears in search results.
-  - Empty/whitespace queries and SQL-injection payloads are safely handled.
-- **Required Tests:**
-  - Backend: exact match ranking, artist match, album match, no-results empty list, pagination bounds, draft exclusion, parameterized query safety, plus **search index refresh tests** for track title update, album title update, artist name update, and `track_artists` modification.
-  - Frontend: debounced query syncs with URL, renders empty/no-results/error states.
-- **Expected Deliverables:** Indexed FTS search API, transactional search indexer, `/search` UI.
+  - `backend/alembic/versions/0002_search_vectors.py`, `backend/app/models/catalog.py`, `backend/app/modules/search/*`, `backend/app/modules/catalog/*`, `backend/app/api/v1/router.py`, `backend/scripts/{seed,reindex_search}.py`
+  - `frontend/src/shared/api/search.ts`, `frontend/src/features/search/*`, `frontend/src/app/{AppShell,routes}.tsx`, `frontend/e2e/search.spec.ts`
+  - `docs/{api/search,releases/m3,m3-architecture,m3-implementation-plan}.md`, `README.md`
+- **Dependencies:** M1 (completed), M2 (completed).
+- **Status & Verification (2026-12-09 on PostgreSQL 16.15):**
+  - M3.1–M3.5 implemented and verified locally (`ruff`, `mypy`, `pytest` 122 passed, `tsc`, `eslint`, `vitest` 35 passed, `vite build`, Playwright 14 passed across `player.spec.ts` and `search.spec.ts`).
+  - Deferred / Post-MVP: `pg_trgm` fuzzy/typo tolerance, `pgvector` semantic search.
 
 ---
 
