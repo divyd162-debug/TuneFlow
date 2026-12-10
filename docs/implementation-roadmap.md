@@ -1,6 +1,6 @@
 # TuneFlow — Milestone Implementation Roadmap
 
-**Phase:** Active Implementation (M0–M3 Complete Locally; M4–M8 Planned)
+**Phase:** Active Implementation (M0–M3 Complete Locally; M4 in PLANNING; M5–M8 Planned)
 **Source of Truth:** [TuneFlow_Technical_Blueprint.md](TuneFlow_Technical_Blueprint.md)
 
 ---
@@ -120,29 +120,30 @@ Build strictly one milestone at a time. Each milestone ends with passing tests, 
 
 ---
 
-### Milestone M4 — Authentication, Sessions & Security Controls
-- **Objective:** Implement secure user accounts, server-side sessions, session-bound CSRF protection, single-worker rate limiting, and role-based access control.
+### Milestone M4 — Authentication, Sessions & Security Controls *(PLANNING)*
+- **Status:** **PLANNING** (Design & implementation plan prepared; no M4 code implemented yet — see [m4-architecture.md](m4-architecture.md) and [m4-implementation-plan.md](m4-implementation-plan.md))
+- **Objective:** Implement secure user accounts, server-side sessions, signed context-bound Double-Submit CSRF protection, single-worker rate limiting, and role-based access control.
 - **Scope:**
-  - Implement `auth` and `users` modules: Argon2id password hashing, email normalization, `POST /auth/register`, `POST /auth/login` (session rotation), `POST /auth/logout` (session revocation), `GET /auth/me`, `GET /auth/csrf`, `GET/PATCH /users/me`.
-  - Opaque 256-bit random session token in `HttpOnly`, `SameSite=Lax`, `Secure` (prod) cookie; SHA-256 hash stored in `sessions`.
-  - **Authenticated requests:** **Session-bound synchronizer CSRF token** for unsafe methods (`POST`, `PUT`, `PATCH`, `DELETE`).
-  - **Pre-authentication requests (`/auth/login`, `/auth/register`):** Short-lived `HttpOnly`, `Secure` (prod), `SameSite=Lax`, `Path=/`, **host-only** pre-auth nonce cookie (`tuneflow_preauth_nonce`) paired with an **HMAC-SHA256 protected CSRF token** bound to that nonce and expiry. Rotate context upon successful login/register (clear pre-auth cookie and issue a fresh session-bound CSRF token).
-  - **All unsafe mutating methods:** Paired with **strict `Origin`/`Referer` header validation**. (`POST /tracks/{id}/playback-url` is non-mutating and CSRF-token-exempt, but retains strict `Origin` + JSON + rate-limit checks.)
-  - Single-worker, single-instance in-memory sliding-window rate limiter on `/auth/login`, `/auth/register`, and `/tracks/{id}/playback-url` using **`TRUSTED_PROXY_IPS`** allowlist for forwarded IP headers (with documented Redis/edge migration trigger).
-  - RBAC FastAPI dependencies (`get_current_user`, `require_admin`).
-  - Frontend `/login`, `/register`, auth bootstrap via `/auth/me`, CSRF token fetch/header injection, protected route wrappers.
+  - Implement `auth` and `users` modules: Argon2id password hashing (`argon2-cffi`, off-event-loop via `asyncio.to_thread` + per-process `asyncio.Semaphore` with thread-lifetime permit release on cancellation/timeout, benchmarked latency/peak-RAM/concurrency accounting for multi-process budgets, verbatim password preservation), email normalization (+ `0003_auth_constraints.py` `SHARE ROW EXCLUSIVE` table lock + preflight checks for blank/malformed/colliding emails & blank display names, retaining `uq_users_email` with canonical `CHECK` constraints), `POST /auth/register`, `POST /auth/login` (session rotation), `POST /auth/logout` (session revocation), `GET /auth/me`, `GET /auth/csrf`, `GET/PATCH /users/me`.
+  - Opaque 256-bit random session token in `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` (prod) host-only cookie (same-site subdomains or reverse proxy; cross-site requires separately reviewed `SameSite=None; Secure`); SHA-256 hash stored in `sessions`; throttled `last_seen_at` updates (`300s`).
+  - **Signed Context-Bound Double-Submit CSRF (`tuneflow_csrf` cookie + `X-CSRF-Token` header):** HMAC-SHA256 signed with `CSRF_SECRET` and bound to **session ID** (`session:<id>`) for authenticated requests or a **short-lived `HttpOnly` host-only pre-auth nonce cookie (`tuneflow_preauth_nonce`)** for `/auth/login` and `/auth/register`, delivered to cross-subdomain SPAs via `GET /auth/csrf` JSON (never reading API-host-only `document.cookie`), and rotated/invalidated on both **login/register AND logout**.
+  - **All unsafe mutating methods:** Paired with **strict `Origin`/`Referer` header validation** (reusing shared validator in `core/security.py`). (`POST /tracks/{id}/playback-url` is the sole route-specific CSRF-token exemption per ADR-003, preserving strict `Origin`/`Referer` + JSON + rate-limit checks.)
+  - Single-worker, single-instance in-memory sliding-window rate limiter on `/auth/login` (per-IP and per-IP+email-hash, evaluated **before** Argon2id), `/auth/register` (per-IP), and `/tracks/{id}/playback-url` using **`TRUSTED_PROXY_IPS`** allowlist for forwarded IP headers (with documented Redis/edge migration trigger).
+  - RBAC FastAPI dependencies (`get_optional_user`, `get_current_user`, `require_admin`) and secure operator admin CLI (`scripts/create_admin.py`).
+  - Frontend `/login`, `/register`, `/account`, auth bootstrap via `/auth/me`, CSRF token fetch/header injection, protected route wrappers (`ProtectedRoute`), while preserving anonymous catalog/search/playback.
 - **Files / Modules Affected:**
-  - `backend/app/core/security.py`, `backend/app/modules/auth/*`, `backend/app/modules/users/*`
-  - `frontend/src/features/auth/*`, `frontend/src/shared/api/client.ts` (CSRF header injection)
+  - `backend/alembic/versions/0003_auth_constraints.py`, `backend/app/models/user.py`, `backend/app/core/{config,logging,security}.py`, `backend/app/modules/auth/*`, `backend/app/modules/users/*`, `backend/scripts/create_admin.py`
+  - `frontend/src/features/auth/*`, `frontend/src/shared/api/{client,auth,playback}.ts`, `frontend/src/app/{AppShell,routes}.tsx`
 - **Dependencies:** M1 (`users` & `sessions` tables).
 - **Acceptance Criteria:**
   - Zero credentials or session tokens stored in `localStorage` or `sessionStorage`.
   - Invalid credentials return generic error; expired/revoked cookies return `401`.
   - State-changing requests without a valid session-bound CSRF token (or valid nonce-bound pre-auth HMAC token) or without a trusted `Origin` return `403`.
-  - Pre-auth tokens are rejected if the pre-auth nonce cookie is missing, mismatched (different browser context), expired, or replayed after login; session-bound tokens from User A's session are rejected on User B's session.
+  - Pre-auth tokens are rejected if the pre-auth nonce cookie is missing, mismatched (different browser context), expired, or replayed after login; session-bound tokens from User A's session are rejected on User B's session; session-bound CSRF tokens are invalidated on login rotation and logout.
+  - Migration `0003` serializes concurrent writes (`SHARE ROW EXCLUSIVE`), aborts safely with diagnostics on case-insensitive email collisions or blank/malformed legacy user values; passwords preserve whitespace verbatim; Argon2 concurrency permits stay held until thread completion (even on cancellation/timeout) and saturation fails fast with `503`.
   - Non-admin users receive `403` on admin endpoints.
 - **Required Tests:**
-  - Negative security tests: wrong password, expired session, revoked session after logout, missing pre-auth nonce cookie, mismatched browser-context pre-auth CSRF token, expired pre-auth CSRF token, pre-auth CSRF reuse after login, missing/cross-session authenticated CSRF token, untrusted `Origin`, spoofed `X-Forwarded-For` from untrusted peer, rate-limit `429`, non-admin `403`.
+  - Negative security tests: wrong password, expired session, revoked session after logout, missing pre-auth nonce cookie, mismatched browser-context pre-auth CSRF token, expired pre-auth CSRF token, anonymous-to-authenticated CSRF transition & invalidation after login/logout rotation, missing/cross-session authenticated CSRF token, untrusted `Origin`, spoofed `X-Forwarded-For` from untrusted peer, rate-limit `429` before Argon2id, concurrent Argon2 `503` + cancellation/timeout permit retention, password whitespace preservation, migration `0003` collision/blank/malformed-email & lock-serialization tests, separate-subdomain browser cookie/CSRF topology test, non-admin `403`.
   - Frontend: login/register validation, auth state refresh on reload.
 - **Expected Deliverables:** Complete cookie-session auth system, session-bound CSRF protection, RBAC dependencies, auth UI.
 
@@ -157,7 +158,7 @@ Build strictly one milestone at a time. Each milestone ends with passing tests, 
   - Enforce MVP playlist visibility scope: **private** playlists (owner-only read/write) and **public** playlists accessible directly by UUID URL (`GET /playlists/{playlist_id}`); owner-only writes/reordering. Custom slugs, playlist discovery feeds, followers, and collaborative playlists remain post-MVP.
   - Frontend `/library`, `/liked`, `/playlist/:id` (with reorder controls), and `/recently-played` pages.
 - **Files / Modules Affected:**
-  - `backend/alembic/versions/0003_library_playlists_history.py`
+  - `backend/alembic/versions/0004_library_playlists_history.py`
   - `backend/app/models/{playlist,library,playback}.py`, `backend/app/modules/{library,playlists,playback}/*`
   - `frontend/src/features/library/*`, `frontend/src/features/player/*` (play event reporting)
 - **Dependencies:** M2 (player progress) + M4 (auth).
