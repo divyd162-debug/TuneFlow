@@ -29,14 +29,26 @@ class ErrorResponse(BaseModel):
 class AppError(Exception):
     """Domain or application error carrying a stable machine code and HTTP status."""
 
-    def __init__(self, status_code: int, code: str, message: str) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        message: str,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         self.status_code = status_code
         self.code = code
         self.message = message
+        self.headers = headers
         super().__init__(message)
 
 
-def build_error_response(status_code: int, code: str, message: str) -> JSONResponse:
+def build_error_response(
+    status_code: int,
+    code: str,
+    message: str,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
     """Build a JSONResponse adhering to the TuneFlow error contract."""
     payload = ErrorResponse(
         error=ErrorDetail(
@@ -45,7 +57,7 @@ def build_error_response(status_code: int, code: str, message: str) -> JSONRespo
             request_id=request_id_ctx.get(),
         )
     )
-    return JSONResponse(status_code=status_code, content=payload.model_dump())
+    return JSONResponse(status_code=status_code, content=payload.model_dump(), headers=headers)
 
 
 def register_exception_handlers(app: FastAPI) -> None:
@@ -53,7 +65,7 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(AppError)
     async def handle_app_error(_request: Request, exc: AppError) -> JSONResponse:
-        return build_error_response(exc.status_code, exc.code, exc.message)
+        return build_error_response(exc.status_code, exc.code, exc.message, headers=exc.headers)
 
     @app.exception_handler(StarletteHTTPException)
     async def handle_http_exception(_request: Request, exc: StarletteHTTPException) -> JSONResponse:

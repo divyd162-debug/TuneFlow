@@ -35,6 +35,19 @@ class Settings(BaseSettings):
     media_signing_secret: str = ""
     playback_rate_limit_per_minute: int = 30
 
+    session_cookie_name: str = "tuneflow_session"
+    session_ttl_hours: int = 168
+    session_cookie_secure: bool = False
+    session_last_seen_update_interval_seconds: int = 300
+
+    password_hasher: Literal["argon2"] = "argon2"
+    argon2_time_cost: int = 3
+    argon2_memory_cost: int = 65536
+    argon2_parallelism: int = 4
+    argon2_max_concurrency: int = 4
+    argon2_acquire_timeout_seconds: float = 2.0
+    argon2_execution_timeout_seconds: float = 5.0
+
     @field_validator("trusted_proxy_ips", mode="before")
     @classmethod
     def parse_trusted_proxies(cls, value: str | list[str]) -> list[str]:
@@ -66,6 +79,33 @@ class Settings(BaseSettings):
                 "MEDIA_SIGNING_SECRET is unset; generated ephemeral per-process secret for %s",
                 self.app_env,
             )
+        return self
+
+    @model_validator(mode="after")
+    def validate_auth_and_argon2_settings(self) -> "Settings":
+        """Validate session cookie security and Argon2id resource-protection parameters."""
+        if not self.session_cookie_name.strip():
+            raise ValueError("SESSION_COOKIE_NAME must not be empty")
+        if self.session_ttl_hours <= 0:
+            raise ValueError("SESSION_TTL_HOURS must be positive")
+        if self.session_last_seen_update_interval_seconds < 0:
+            raise ValueError("SESSION_LAST_SEEN_UPDATE_INTERVAL_SECONDS must be non-negative")
+        if self.app_env == "production":
+            if "session_cookie_secure" in self.model_fields_set and not self.session_cookie_secure:
+                raise ValueError("SESSION_COOKIE_SECURE must be true in production")
+            self.session_cookie_secure = True
+        if self.argon2_time_cost < 2:
+            raise ValueError("ARGON2_TIME_COST must be >= 2")
+        if self.argon2_memory_cost < 19456:
+            raise ValueError("ARGON2_MEMORY_COST must be >= 19456 KiB (19 MiB)")
+        if self.argon2_parallelism < 1:
+            raise ValueError("ARGON2_PARALLELISM must be >= 1")
+        if self.argon2_max_concurrency < 1:
+            raise ValueError("ARGON2_MAX_CONCURRENCY must be >= 1")
+        if self.argon2_acquire_timeout_seconds <= 0:
+            raise ValueError("ARGON2_ACQUIRE_TIMEOUT_SECONDS must be positive")
+        if self.argon2_execution_timeout_seconds <= 0:
+            raise ValueError("ARGON2_EXECUTION_TIMEOUT_SECONDS must be positive")
         return self
 
 

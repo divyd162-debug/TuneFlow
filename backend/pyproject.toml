@@ -9,6 +9,8 @@ description = "TuneFlow modular monolith backend API"
 requires-python = ">=3.12"
 dependencies = [
     "alembic>=1.14.0,<2.0.0",
+    "argon2-cffi>=23.1.0,<26.0.0",
+    "email-validator>=2.2.0,<3.0.0",
     "fastapi>=0.115.0,<1.0.0",
     "opentelemetry-api>=1.44.0,<1.46.0",
     "psycopg[binary]>=3.2.0,<4.0.0",
