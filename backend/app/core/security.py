@@ -2,17 +2,20 @@ import asyncio
 import contextlib
 import contextvars
 import hashlib
+import hmac
 import logging
 import math
 import re
 import secrets
 import threading
+import time
 from collections.abc import Callable
-from typing import TypeVar
+from typing import Literal, TypeVar
+from urllib.parse import urlsplit
 
 import argon2
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
-from fastapi import Response, status
+from fastapi import Request, Response, status
 
 from app.core.errors import AppError
 
@@ -22,6 +25,10 @@ T = TypeVar("T")
 
 MIN_PASSWORD_LENGTH = 12
 MAX_PASSWORD_LENGTH = 128
+CSRF_PREAUTH_CTX: Literal["p"] = "p"
+CSRF_SESSION_CTX: Literal["s"] = "s"
+CSRF_BOOTSTRAP_MIN_REMAINING_SECONDS = 60
+_PREAUTH_NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 
 # Canonical accepted-email policy shared across Pydantic schemas, 0003 preflight, and PostgreSQL.
 CANONICAL_EMAIL_PG_REGEX = (
@@ -67,6 +74,67 @@ def validate_canonical_email(normalized: str) -> str:
     return normalized
 
 
+def normalize_origin(raw_url: str, *, allow_path: bool = False) -> str:
+    """Normalize an HTTP/HTTPS origin to lowercase `scheme://host[:port]`."""
+    stripped = raw_url.strip()
+    if not stripped or stripped.lower() == "null":
+        return "null"
+    if any(ch.isspace() for ch in stripped):
+        return "invalid"
+
+    parsed = urlsplit(stripped)
+    scheme = parsed.scheme.lower()
+    if (
+        scheme not in {"http", "https"}
+        or not parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return "invalid"
+    if not allow_path and (parsed.path or parsed.query or parsed.fragment):
+        return "invalid"
+    return f"{scheme}://{parsed.netloc.lower()}"
+
+
+def validate_origin_and_referer(request: Request, frontend_origin: str) -> None:
+    """Enforce Origin/Referer matching `frontend_origin` when present; reject `Origin: null`."""
+    expected = normalize_origin(frontend_origin, allow_path=False)
+    origin_header = request.headers.get("origin")
+    if origin_header is not None:
+        if normalize_origin(origin_header, allow_path=False) != expected:
+            raise AppError(
+                status.HTTP_403_FORBIDDEN,
+                "origin_not_allowed",
+                "Untrusted request origin",
+            )
+        return
+
+    referer_header = request.headers.get("referer")
+    if referer_header is not None and normalize_origin(referer_header, allow_path=True) != expected:
+        raise AppError(
+            status.HTTP_403_FORBIDDEN,
+            "origin_not_allowed",
+            "Untrusted request referer",
+        )
+
+
+def detect_duplicate_cookies(request: Request, protected_names: set[str]) -> set[str]:
+    """Scan raw Cookie headers before dict parsing to detect duplicate security cookies."""
+    counts: dict[str, int] = {}
+    for raw_header in request.headers.getlist("cookie"):
+        for segment in raw_header.split(";"):
+            cleaned = segment.strip()
+            if not cleaned:
+                continue
+            name, sep, _value = cleaned.partition("=")
+            if not sep:
+                continue
+            cookie_name = name.strip()
+            if cookie_name in protected_names:
+                counts[cookie_name] = counts.get(cookie_name, 0) + 1
+    return {name for name, count in counts.items() if count > 1}
+
+
 def generate_session_token() -> str:
     """Generate an opaque cryptographically random token with 256 bits of entropy."""
     return secrets.token_urlsafe(32)
@@ -75,6 +143,42 @@ def generate_session_token() -> str:
 def hash_session_token(raw_token: str) -> str:
     """Return the 64-character SHA-256 hex digest of a session token."""
     return hashlib.sha256(raw_token.encode("ascii")).hexdigest()
+
+
+def _set_host_only_cookie(
+    response: Response,
+    *,
+    cookie_name: str,
+    value: str,
+    max_age_seconds: int,
+    secure: bool,
+) -> None:
+    response.set_cookie(
+        key=cookie_name,
+        value=value,
+        max_age=max_age_seconds,
+        path="/",
+        domain=None,
+        secure=secure,
+        httponly=True,
+        samesite="lax",
+    )
+
+
+def _clear_host_only_cookie(
+    response: Response,
+    *,
+    cookie_name: str,
+    secure: bool,
+) -> None:
+    response.delete_cookie(
+        key=cookie_name,
+        path="/",
+        domain=None,
+        secure=secure,
+        httponly=True,
+        samesite="lax",
+    )
 
 
 def set_session_cookie(
@@ -86,15 +190,12 @@ def set_session_cookie(
     secure: bool,
 ) -> None:
     """Set the HttpOnly host-only session cookie with TuneFlow security attributes."""
-    response.set_cookie(
-        key=cookie_name,
+    _set_host_only_cookie(
+        response,
+        cookie_name=cookie_name,
         value=raw_token,
-        max_age=max_age_seconds,
-        path="/",
-        domain=None,
+        max_age_seconds=max_age_seconds,
         secure=secure,
-        httponly=True,
-        samesite="lax",
     )
 
 
@@ -105,14 +206,163 @@ def clear_session_cookie(
     secure: bool,
 ) -> None:
     """Clear the session cookie using matching Path/SameSite/Secure/HttpOnly attributes."""
-    response.delete_cookie(
-        key=cookie_name,
-        path="/",
-        domain=None,
+    _clear_host_only_cookie(response, cookie_name=cookie_name, secure=secure)
+
+
+def set_csrf_cookie(
+    response: Response,
+    *,
+    cookie_name: str,
+    token: str,
+    max_age_seconds: int,
+    secure: bool,
+) -> None:
+    """Set the signed host-only HttpOnly Double-Submit CSRF cookie."""
+    _set_host_only_cookie(
+        response,
+        cookie_name=cookie_name,
+        value=token,
+        max_age_seconds=max_age_seconds,
         secure=secure,
-        httponly=True,
-        samesite="lax",
     )
+
+
+def clear_csrf_cookie(
+    response: Response,
+    *,
+    cookie_name: str,
+    secure: bool,
+) -> None:
+    """Clear the CSRF cookie using matching host-only attributes."""
+    _clear_host_only_cookie(response, cookie_name=cookie_name, secure=secure)
+
+
+def set_preauth_nonce_cookie(
+    response: Response,
+    *,
+    cookie_name: str,
+    nonce: str,
+    max_age_seconds: int,
+    secure: bool,
+) -> None:
+    """Set the host-only HttpOnly pre-authentication CSRF binding nonce cookie."""
+    _set_host_only_cookie(
+        response,
+        cookie_name=cookie_name,
+        value=nonce,
+        max_age_seconds=max_age_seconds,
+        secure=secure,
+    )
+
+
+def clear_preauth_nonce_cookie(
+    response: Response,
+    *,
+    cookie_name: str,
+    secure: bool,
+) -> None:
+    """Clear the pre-authentication CSRF binding nonce cookie."""
+    _clear_host_only_cookie(response, cookie_name=cookie_name, secure=secure)
+
+
+class CsrfService:
+    """HMAC-SHA256 signed context-bound Double-Submit CSRF token engine."""
+
+    def __init__(
+        self,
+        *,
+        secret: str,
+        ttl_seconds: int = 3600,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        if not secret:
+            raise ValueError("CSRF secret must not be empty")
+        if ttl_seconds <= 0:
+            raise ValueError("CSRF ttl_seconds must be positive")
+        self._secret_bytes = secret.encode("utf-8")
+        self._ttl_seconds = ttl_seconds
+        self._clock = clock
+
+    @staticmethod
+    def generate_preauth_nonce() -> str:
+        """Generate a 128-bit URL-safe pre-authentication binding nonce."""
+        return secrets.token_urlsafe(16)
+
+    @staticmethod
+    def is_valid_preauth_nonce(nonce: str | None) -> bool:
+        """Verify structural validity of a pre-auth nonce cookie value."""
+        return bool(nonce and _PREAUTH_NONCE_RE.fullmatch(nonce))
+
+    def _compute_ctx_mac(self, ctx_type: Literal["p", "s"], context_id: str) -> str:
+        msg = f"{ctx_type}:{context_id}".encode()
+        return hmac.new(self._secret_bytes, msg, hashlib.sha256).hexdigest()
+
+    def _sign(self, payload: str) -> str:
+        return hmac.new(self._secret_bytes, payload.encode("ascii"), hashlib.sha256).hexdigest()
+
+    def mint_preauth_token(self, nonce: str) -> str:
+        """Issue an HMAC-SHA256 CSRF token bound to an anonymous pre-auth nonce."""
+        return self._mint_token(ctx_type=CSRF_PREAUTH_CTX, context_id=nonce)
+
+    def mint_session_token(self, session_id: str) -> str:
+        """Issue an HMAC-SHA256 CSRF token bound to an authenticated server session ID."""
+        return self._mint_token(ctx_type=CSRF_SESSION_CTX, context_id=session_id)
+
+    def _mint_token(self, *, ctx_type: Literal["p", "s"], context_id: str) -> str:
+        exp_unix = int(self._clock()) + self._ttl_seconds
+        jti = secrets.token_urlsafe(12)
+        ctx_mac = self._compute_ctx_mac(ctx_type, context_id)
+        payload = f"v1.{ctx_type}.{exp_unix}.{jti}.{ctx_mac}"
+        sig = self._sign(payload)
+        return f"{payload}.{sig}"
+
+    def verify_signature_and_expiry(
+        self,
+        token: str | None,
+        *,
+        min_remaining_seconds: int = 0,
+    ) -> bool:
+        """Verify structural validity, HMAC signature, and expiration before DB lookups."""
+        if not token or len(token) > 512 or not token.isascii():
+            return False
+
+        parts = token.split(".")
+        if len(parts) != 6:
+            return False
+
+        version, ctx_type, exp_str, jti, ctx_mac, sig = parts
+        if version != "v1" or ctx_type not in {"p", "s"} or not jti or not exp_str.isdigit():
+            return False
+
+        payload = f"{version}.{ctx_type}.{exp_str}.{jti}.{ctx_mac}"
+        expected_sig = self._sign(payload)
+        if not hmac.compare_digest(sig, expected_sig):
+            return False
+
+        return int(exp_str) > int(self._clock()) + min_remaining_seconds
+
+    def verify_token(
+        self,
+        token: str | None,
+        *,
+        expected_ctx_type: Literal["p", "s"],
+        context_id: str,
+        min_remaining_seconds: int = 0,
+    ) -> bool:
+        """Verify token format, HMAC signature, expiration, and context binding."""
+        if not context_id or not self.verify_signature_and_expiry(
+            token, min_remaining_seconds=min_remaining_seconds
+        ):
+            return False
+
+        assert token is not None
+        parts = token.split(".")
+        ctx_type, ctx_mac = parts[1], parts[4]
+        if not hmac.compare_digest(ctx_type, expected_ctx_type):
+            return False
+
+        expected_ctx_mac = self._compute_ctx_mac(expected_ctx_type, context_id)
+        return hmac.compare_digest(ctx_mac, expected_ctx_mac)
 
 
 class Argon2PasswordService:

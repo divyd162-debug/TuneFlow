@@ -2,11 +2,13 @@ import logging
 import secrets
 from functools import lru_cache
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
+_PLACEHOLDER_CSRF_SECRET = "replace_with_random_32_byte_hex_secret"
 
 
 class Settings(BaseSettings):
@@ -39,6 +41,11 @@ class Settings(BaseSettings):
     session_ttl_hours: int = 168
     session_cookie_secure: bool = False
     session_last_seen_update_interval_seconds: int = 300
+
+    csrf_cookie_name: str = "tuneflow_csrf"
+    preauth_nonce_cookie_name: str = "tuneflow_preauth_nonce"
+    csrf_secret: str = ""
+    csrf_token_ttl_seconds: int = 3600
 
     password_hasher: Literal["argon2"] = "argon2"
     argon2_time_cost: int = 3
@@ -79,6 +86,74 @@ class Settings(BaseSettings):
                 "MEDIA_SIGNING_SECRET is unset; generated ephemeral per-process secret for %s",
                 self.app_env,
             )
+        return self
+
+    @model_validator(mode="after")
+    def validate_frontend_origin_and_csrf_settings(self) -> "Settings":
+        """Validate canonical FRONTEND_ORIGIN and CSRF signing/cookie configuration."""
+        raw_origin = self.frontend_origin.strip()
+        if not raw_origin or raw_origin == "*" or raw_origin.lower() == "null":
+            raise ValueError("FRONTEND_ORIGIN must be an explicit non-wildcard origin")
+
+        parsed = urlsplit(raw_origin)
+        scheme = parsed.scheme.lower()
+        if (
+            scheme not in {"http", "https"}
+            or not parsed.netloc
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path not in ("", "/")
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("FRONTEND_ORIGIN must be a valid scheme://host[:port] origin")
+        if parsed.path == "/":
+            raise ValueError("FRONTEND_ORIGIN must not include a trailing path or slash")
+        if self.app_env == "production" and scheme != "https":
+            raise ValueError("FRONTEND_ORIGIN must use https:// in production")
+
+        self.frontend_origin = f"{scheme}://{parsed.netloc.lower()}"
+
+        self.csrf_cookie_name = self.csrf_cookie_name.strip()
+        self.preauth_nonce_cookie_name = self.preauth_nonce_cookie_name.strip()
+        if not self.csrf_cookie_name:
+            raise ValueError("CSRF_COOKIE_NAME must not be empty")
+        if not self.preauth_nonce_cookie_name:
+            raise ValueError("PREAUTH_NONCE_COOKIE_NAME must not be empty")
+        if (
+            len(
+                {
+                    self.session_cookie_name.strip(),
+                    self.csrf_cookie_name,
+                    self.preauth_nonce_cookie_name,
+                }
+            )
+            < 3
+        ):
+            raise ValueError(
+                "SESSION_COOKIE_NAME, CSRF_COOKIE_NAME, "
+                "and PREAUTH_NONCE_COOKIE_NAME must be distinct"
+            )
+        if self.csrf_token_ttl_seconds <= 0:
+            raise ValueError("CSRF_TOKEN_TTL_SECONDS must be positive")
+
+        self.csrf_secret = self.csrf_secret.strip()
+        if self.app_env == "production":
+            if (
+                self.csrf_secret == _PLACEHOLDER_CSRF_SECRET
+                or len(self.csrf_secret.encode("utf-8")) < 32
+            ):
+                raise ValueError(
+                    "CSRF_SECRET must be configured, non-placeholder, "
+                    "and at least 32 bytes in production"
+                )
+        elif not self.csrf_secret or self.csrf_secret == _PLACEHOLDER_CSRF_SECRET:
+            self.csrf_secret = secrets.token_urlsafe(32)
+            logger.warning(
+                "CSRF_SECRET is unset/placeholder; generated ephemeral per-process secret for %s",
+                self.app_env,
+            )
+
         return self
 
     @model_validator(mode="after")

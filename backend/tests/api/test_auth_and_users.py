@@ -17,13 +17,26 @@ def _cookie_headers(resp: httpx.Response) -> list[str]:
     return resp.headers.get_list("set-cookie")
 
 
+async def _csrf_headers(
+    client: httpx.AsyncClient,
+    *,
+    origin: str = "http://localhost:5173",
+) -> dict[str, str]:
+    csrf_resp = await client.get("/api/v1/auth/csrf")
+    assert csrf_resp.status_code == 200
+    token = csrf_resp.json()["csrf_token"]
+    return {"Origin": origin, "X-CSRF-Token": token}
+
+
 async def test_register_normalizes_email_hashes_argon2id_and_preserves_password_whitespace(
     db_client: httpx.AsyncClient,
     db_session: AsyncSession,
 ) -> None:
     raw_password = "  correct horse battery  "
+    reg_headers = await _csrf_headers(db_client)
     resp = await db_client.post(
         "/api/v1/auth/register",
+        headers=reg_headers,
         json={
             "email": "  Listener.One@Example.COM ",
             "password": raw_password,
@@ -38,14 +51,16 @@ async def test_register_normalizes_email_hashes_argon2id_and_preserves_password_
     assert "password_hash" not in body
     assert "token_hash" not in body
 
-    cookies = _cookie_headers(resp)
-    assert len(cookies) == 1
-    cookie_header = cookies[0].lower()
-    assert "tuneflow_session=" in cookie_header
+    cookies = [c.lower() for c in _cookie_headers(resp)]
+    session_cookies = [c for c in cookies if c.startswith("tuneflow_session=")]
+    assert len(session_cookies) == 1
+    cookie_header = session_cookies[0]
     assert "httponly" in cookie_header
     assert "samesite=lax" in cookie_header
     assert "path=/" in cookie_header
     assert "domain=" not in cookie_header
+    assert any(c.startswith("tuneflow_preauth_nonce=") and "max-age=0" in c for c in cookies)
+    assert any(c.startswith("tuneflow_csrf=") and "httponly" in c for c in cookies)
 
     raw_token = resp.cookies.get("tuneflow_session")
     assert raw_token is not None
@@ -64,12 +79,14 @@ async def test_register_normalizes_email_hashes_argon2id_and_preserves_password_
     # Verify whitespace was preserved verbatim: trimmed password fails, exact spaces succeed
     bad_login = await db_client.post(
         "/api/v1/auth/login",
+        headers=await _csrf_headers(db_client),
         json={"email": "listener.one@example.com", "password": raw_password.strip()},
     )
     assert bad_login.status_code == 401
 
     good_login = await db_client.post(
         "/api/v1/auth/login",
+        headers=await _csrf_headers(db_client),
         json={"email": "LISTENER.ONE@example.com", "password": raw_password},
     )
     assert good_login.status_code == 200
@@ -78,8 +95,10 @@ async def test_register_normalizes_email_hashes_argon2id_and_preserves_password_
 async def test_register_rejects_client_supplied_role_and_bad_passwords(
     db_client: httpx.AsyncClient,
 ) -> None:
+    headers = await _csrf_headers(db_client)
     role_resp = await db_client.post(
         "/api/v1/auth/register",
+        headers=headers,
         json={
             "email": "attacker@example.com",
             "password": "strong-passphrase-1234",
@@ -92,18 +111,21 @@ async def test_register_rejects_client_supplied_role_and_bad_passwords(
 
     short_pw = await db_client.post(
         "/api/v1/auth/register",
+        headers=headers,
         json={"email": "short@example.com", "password": "too-short", "display_name": "Short"},
     )
     assert short_pw.status_code == 422
 
     blank_pw = await db_client.post(
         "/api/v1/auth/register",
+        headers=headers,
         json={"email": "blank@example.com", "password": " " * 16, "display_name": "Blank"},
     )
     assert blank_pw.status_code == 422
 
     too_long_pw = await db_client.post(
         "/api/v1/auth/register",
+        headers=headers,
         json={"email": "long@example.com", "password": "x" * 129, "display_name": "Long"},
     )
     assert too_long_pw.status_code == 422
@@ -123,6 +145,7 @@ async def test_register_duplicate_and_concurrent_duplicate_return_409(
 
     first = await db_client.post(
         "/api/v1/auth/register",
+        headers=await _csrf_headers(db_client),
         json={
             "email": "dup@example.com",
             "password": "correct horse battery staple",
@@ -133,6 +156,7 @@ async def test_register_duplicate_and_concurrent_duplicate_return_409(
 
     second = await db_client.post(
         "/api/v1/auth/register",
+        headers=await _csrf_headers(db_client),
         json={
             "email": "DUP@Example.COM",
             "password": "another strong passphrase",
@@ -160,8 +184,10 @@ async def test_register_duplicate_and_concurrent_duplicate_return_409(
         local_app.dependency_overrides[get_db_session] = _override
         transport = httpx.ASGITransport(app=local_app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
+            headers = await _csrf_headers(c)
             r = await c.post(
                 "/api/v1/auth/register",
+                headers=headers,
                 json={
                     "email": "race@example.com",
                     "password": "race-condition-password-123",
@@ -180,6 +206,7 @@ async def test_login_generic_errors_session_rotation_and_multi_device_preservati
 ) -> None:
     reg = await db_client.post(
         "/api/v1/auth/register",
+        headers=await _csrf_headers(db_client),
         json={
             "email": "multi@example.com",
             "password": "multi-device-passphrase-1",
@@ -193,10 +220,12 @@ async def test_login_generic_errors_session_rotation_and_multi_device_preservati
     # Generic 401 errors are identical for unknown email and wrong password
     unknown_resp = await db_client.post(
         "/api/v1/auth/login",
+        headers=await _csrf_headers(db_client),
         json={"email": "nobody@example.com", "password": "wrong-password-123"},
     )
     wrong_pw_resp = await db_client.post(
         "/api/v1/auth/login",
+        headers=await _csrf_headers(db_client),
         json={"email": "multi@example.com", "password": "wrong-password-123"},
     )
     assert unknown_resp.status_code == 401
@@ -208,6 +237,7 @@ async def test_login_generic_errors_session_rotation_and_multi_device_preservati
     db_client.cookies.clear()
     login2 = await db_client.post(
         "/api/v1/auth/login",
+        headers=await _csrf_headers(db_client),
         json={"email": "multi@example.com", "password": "multi-device-passphrase-1"},
     )
     assert login2.status_code == 200
@@ -216,9 +246,11 @@ async def test_login_generic_errors_session_rotation_and_multi_device_preservati
     assert device2_token != device1_token
 
     # Device 1 re-logs in -> rotates ONLY device 1's session, leaving device 2 active!
+    db_client.cookies.clear()
     db_client.cookies.set("tuneflow_session", device1_token)
     login1_rotated = await db_client.post(
         "/api/v1/auth/login",
+        headers=await _csrf_headers(db_client),
         json={"email": "multi@example.com", "password": "multi-device-passphrase-1"},
     )
     assert login1_rotated.status_code == 200
@@ -227,20 +259,27 @@ async def test_login_generic_errors_session_rotation_and_multi_device_preservati
     assert device1_new_token != device1_token
 
     # Old device 1 token is revoked (401)
+    db_client.cookies.clear()
     db_client.cookies.set("tuneflow_session", device1_token)
     assert (await db_client.get("/api/v1/auth/me")).status_code == 401
 
     # New device 1 token and device 2 token are both active (200)
+    db_client.cookies.clear()
     db_client.cookies.set("tuneflow_session", device1_new_token)
     assert (await db_client.get("/api/v1/auth/me")).status_code == 200
+    db_client.cookies.clear()
     db_client.cookies.set("tuneflow_session", device2_token)
     assert (await db_client.get("/api/v1/auth/me")).status_code == 200
 
     # Logging out on device 1 revokes device 1 while preserving device 2
+    db_client.cookies.clear()
     db_client.cookies.set("tuneflow_session", device1_new_token)
-    assert (await db_client.post("/api/v1/auth/logout")).status_code == 204
+    logout_headers = await _csrf_headers(db_client)
+    assert (await db_client.post("/api/v1/auth/logout", headers=logout_headers)).status_code == 204
+    db_client.cookies.clear()
     db_client.cookies.set("tuneflow_session", device1_new_token)
     assert (await db_client.get("/api/v1/auth/me")).status_code == 401
+    db_client.cookies.clear()
     db_client.cookies.set("tuneflow_session", device2_token)
     assert (await db_client.get("/api/v1/auth/me")).status_code == 200
 
@@ -253,6 +292,7 @@ async def test_auth_never_logs_raw_passwords_or_session_tokens(
     caplog.set_level("DEBUG")
     reg = await db_client.post(
         "/api/v1/auth/register",
+        headers=await _csrf_headers(db_client),
         json={
             "email": "nolog@example.com",
             "password": secret_pw,
@@ -265,13 +305,15 @@ async def test_auth_never_logs_raw_passwords_or_session_tokens(
 
     await db_client.post(
         "/api/v1/auth/login",
+        headers=await _csrf_headers(db_client),
         json={"email": "nolog@example.com", "password": secret_pw},
     )
     await db_client.post(
         "/api/v1/auth/login",
+        headers=await _csrf_headers(db_client),
         json={"email": "nolog@example.com", "password": "wrong-" + secret_pw},
     )
-    await db_client.post("/api/v1/auth/logout")
+    await db_client.post("/api/v1/auth/logout", headers=await _csrf_headers(db_client))
 
     combined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
     assert secret_pw not in combined_logs
@@ -288,6 +330,7 @@ async def test_session_expiry_revocation_inactive_user_and_throttled_last_seen(
 
     reg = await db_client.post(
         "/api/v1/auth/register",
+        headers=await _csrf_headers(db_client),
         json={
             "email": "lifecycle@example.com",
             "password": "lifecycle-passphrase-123",
@@ -331,6 +374,7 @@ async def test_session_expiry_revocation_inactive_user_and_throttled_last_seen(
     assert (await db_client.get("/api/v1/auth/me")).status_code == 401
     inactive_login = await db_client.post(
         "/api/v1/auth/login",
+        headers=await _csrf_headers(db_client),
         json={"email": "lifecycle@example.com", "password": "lifecycle-passphrase-123"},
     )
     assert inactive_login.status_code == 401
@@ -352,6 +396,7 @@ async def test_logout_revokes_session_clears_cookie_and_is_idempotent(
 ) -> None:
     reg = await db_client.post(
         "/api/v1/auth/register",
+        headers=await _csrf_headers(db_client),
         json={
             "email": "logout@example.com",
             "password": "logout-passphrase-1234",
@@ -361,11 +406,17 @@ async def test_logout_revokes_session_clears_cookie_and_is_idempotent(
     token = reg.cookies.get("tuneflow_session")
     assert token is not None
 
-    logout_resp = await db_client.post("/api/v1/auth/logout")
+    logout_resp = await db_client.post(
+        "/api/v1/auth/logout",
+        headers=await _csrf_headers(db_client),
+    )
     assert logout_resp.status_code == 204
-    set_cookie = _cookie_headers(logout_resp)[0].lower()
-    assert "tuneflow_session=" in set_cookie
-    assert "max-age=0" in set_cookie
+    cleared_cookies = [c.lower() for c in _cookie_headers(logout_resp)]
+    assert any(c.startswith("tuneflow_session=") and "max-age=0" in c for c in cleared_cookies)
+    assert any(c.startswith("tuneflow_csrf=") and "max-age=0" in c for c in cleared_cookies)
+    assert any(
+        c.startswith("tuneflow_preauth_nonce=") and "max-age=0" in c for c in cleared_cookies
+    )
 
     sess = await db_session.scalar(
         select(Session).where(Session.token_hash == hash_session_token(token))
@@ -377,8 +428,12 @@ async def test_logout_revokes_session_clears_cookie_and_is_idempotent(
     db_client.cookies.set("tuneflow_session", token)
     assert (await db_client.get("/api/v1/auth/me")).status_code == 401
 
-    # Repeated logout is safe and returns 204
-    repeat = await db_client.post("/api/v1/auth/logout")
+    # Repeated logout with refreshed pre-auth CSRF token is safe and returns 204
+    db_client.cookies.clear()
+    repeat = await db_client.post(
+        "/api/v1/auth/logout",
+        headers=await _csrf_headers(db_client),
+    )
     assert repeat.status_code == 204
 
 
@@ -389,6 +444,7 @@ async def test_users_me_get_and_patch_allowlist(
 
     await db_client.post(
         "/api/v1/auth/register",
+        headers=await _csrf_headers(db_client),
         json={
             "email": "profile@example.com",
             "password": "profile-passphrase-1234",
@@ -403,17 +459,23 @@ async def test_users_me_get_and_patch_allowlist(
     assert "password_hash" not in profile_resp.json()
 
     # Forbidden fields rejected (422)
+    patch_headers = await _csrf_headers(db_client)
     for bad_payload in [
         {"display_name": "New", "role": "admin"},
         {"display_name": "New", "is_active": False},
         {"display_name": "New", "email": "hacked@example.com"},
         {"display_name": "   "},
     ]:
-        bad_patch = await db_client.patch("/api/v1/users/me", json=bad_payload)
+        bad_patch = await db_client.patch(
+            "/api/v1/users/me",
+            headers=patch_headers,
+            json=bad_payload,
+        )
         assert bad_patch.status_code == 422
 
     good_patch = await db_client.patch(
         "/api/v1/users/me",
+        headers=patch_headers,
         json={"display_name": "  Updated Listener  "},
     )
     assert good_patch.status_code == 200
@@ -453,6 +515,7 @@ async def test_login_transparent_argon2_rehash_and_create_admin_cli(
     # Logging in upgrades password_hash to t=3 transparently
     login_resp = await db_client.post(
         "/api/v1/auth/login",
+        headers=await _csrf_headers(db_client),
         json={"email": "admin.user@example.com", "password": "  admin passphrase 1234  "},
     )
     assert login_resp.status_code == 200
@@ -474,6 +537,7 @@ async def test_login_transparent_argon2_rehash_and_create_admin_cli(
     # Promote an existing listener account cleanly
     await db_client.post(
         "/api/v1/auth/register",
+        headers=await _csrf_headers(db_client),
         json={
             "email": "promoteme@example.com",
             "password": "promote-passphrase-123",
@@ -530,15 +594,18 @@ async def test_validation_skips_argon2_and_saturation_returns_503_with_retry_aft
     # Invalid request fails Pydantic validation BEFORE invoking Argon2id
     bad_reg = await db_client.post(
         "/api/v1/auth/register",
+        headers=await _csrf_headers(db_client),
         json={"email": "not-an-email", "password": "short", "display_name": "Bad"},
     )
     assert bad_reg.status_code == 422
     assert argon2_calls == 0
 
     # Concurrent saturation over HTTP returns 503 + Retry-After
+    sat_headers = await _csrf_headers(db_client)
     first_task = asyncio.create_task(
         db_client.post(
             "/api/v1/auth/login",
+            headers=sat_headers,
             json={"email": "unknown@example.com", "password": "some-password-123"},
         )
     )
@@ -546,6 +613,7 @@ async def test_validation_skips_argon2_and_saturation_returns_503_with_retry_aft
 
     saturated_resp = await db_client.post(
         "/api/v1/auth/login",
+        headers=sat_headers,
         json={"email": "unknown2@example.com", "password": "some-password-123"},
     )
     assert saturated_resp.status_code == 503

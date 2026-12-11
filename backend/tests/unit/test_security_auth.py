@@ -9,9 +9,11 @@ from app.core.config import Settings
 from app.core.errors import AppError
 from app.core.security import (
     Argon2PasswordService,
+    CsrfService,
     generate_session_token,
     hash_session_token,
     normalize_email,
+    normalize_origin,
 )
 
 
@@ -292,25 +294,115 @@ async def test_argon2_runs_off_event_loop() -> None:
 
 
 def test_settings_production_cookie_and_argon2_validation() -> None:
+    valid_secret = "a" * 32
+    valid_csrf = "b" * 32
+
     with pytest.raises(ValueError, match="SESSION_COOKIE_SECURE"):
         Settings(
             app_env="production",
-            media_signing_secret="a" * 32,
+            media_signing_secret=valid_secret,
+            csrf_secret=valid_csrf,
+            frontend_origin="https://app.tuneflow.app",
             session_cookie_secure=False,
         )
+
+    with pytest.raises(ValueError, match="https:// in production"):
+        Settings(
+            app_env="production",
+            media_signing_secret=valid_secret,
+            csrf_secret=valid_csrf,
+            frontend_origin="http://app.tuneflow.app",
+        )
+
+    for bad_origin in [
+        "*",
+        "null",
+        "https://app.tuneflow.app/",
+        "https://app.tuneflow.app/path",
+        "ftp://app.tuneflow.app",
+    ]:
+        with pytest.raises(ValueError, match="FRONTEND_ORIGIN"):
+            Settings(frontend_origin=bad_origin)
+
+    with pytest.raises(ValueError, match="CSRF_SECRET"):
+        Settings(
+            app_env="production",
+            media_signing_secret=valid_secret,
+            csrf_secret="replace_with_random_32_byte_hex_secret",
+            frontend_origin="https://app.tuneflow.app",
+        )
+
+    with pytest.raises(ValueError, match="distinct"):
+        Settings(csrf_cookie_name="tuneflow_session")
 
     with pytest.raises(ValueError, match="ARGON2_MEMORY_COST"):
         Settings(argon2_memory_cost=1024)
 
     prod_default_settings = Settings(
         app_env="production",
-        media_signing_secret="a" * 32,
+        media_signing_secret=valid_secret,
+        csrf_secret=valid_csrf,
+        frontend_origin="HTTPS://APP.TuneFlow.app",
     )
     assert prod_default_settings.session_cookie_secure is True
+    assert prod_default_settings.frontend_origin == "https://app.tuneflow.app"
 
     prod_settings = Settings(
         app_env="production",
-        media_signing_secret="a" * 32,
+        media_signing_secret=valid_secret,
+        csrf_secret=valid_csrf,
+        frontend_origin="https://app.tuneflow.app",
         session_cookie_secure=True,
     )
     assert prod_settings.session_cookie_secure is True
+
+
+def test_normalize_origin_rules() -> None:
+    assert normalize_origin("https://APP.TuneFlow.app") == "https://app.tuneflow.app"
+    assert normalize_origin("http://app.localhost:5173") == "http://app.localhost:5173"
+    assert normalize_origin("null") == "null"
+    assert normalize_origin("NULL") == "null"
+    assert normalize_origin("") == "null"
+    assert normalize_origin("https://app.tuneflow.app/path") == "invalid"
+    assert normalize_origin("https://user:pass@app.tuneflow.app") == "invalid"
+    assert normalize_origin("ftp://app.tuneflow.app") == "invalid"
+    assert (
+        normalize_origin("https://app.tuneflow.app/login?next=/account", allow_path=True)
+        == "https://app.tuneflow.app"
+    )
+
+
+def test_csrf_service_signing_expiry_and_context_binding() -> None:
+    now = 1_700_000_000.0
+    csrf = CsrfService(secret="s" * 32, ttl_seconds=3600, clock=lambda: now)
+
+    nonce = csrf.generate_preauth_nonce()
+    assert csrf.is_valid_preauth_nonce(nonce) is True
+    assert csrf.is_valid_preauth_nonce("short") is False
+
+    preauth_tok = csrf.mint_preauth_token(nonce)
+    sess_tok = csrf.mint_session_token("sess-1")
+    assert csrf.verify_token(preauth_tok, expected_ctx_type="p", context_id=nonce) is True
+    assert csrf.verify_token(sess_tok, expected_ctx_type="s", context_id="sess-1") is True
+
+    # Context / cross-session / tampering checks
+    assert csrf.verify_token(preauth_tok, expected_ctx_type="s", context_id="sess-1") is False
+    assert csrf.verify_token(sess_tok, expected_ctx_type="p", context_id=nonce) is False
+    assert csrf.verify_token(sess_tok, expected_ctx_type="s", context_id="sess-2") is False
+
+    parts = sess_tok.split(".")
+    tampered_sig = ".".join([*parts[:-1], "0" * 64])
+    assert csrf.verify_token(tampered_sig, expected_ctx_type="s", context_id="sess-1") is False
+
+    # Near-expiry buffer and deterministic expiration without sleeps
+    now = 1_700_003_550.0
+    assert (
+        csrf.verify_token(
+            sess_tok, expected_ctx_type="s", context_id="sess-1", min_remaining_seconds=60
+        )
+        is False
+    )
+    assert csrf.verify_token(sess_tok, expected_ctx_type="s", context_id="sess-1") is True
+
+    now = 1_700_003_600.0
+    assert csrf.verify_token(sess_tok, expected_ctx_type="s", context_id="sess-1") is False

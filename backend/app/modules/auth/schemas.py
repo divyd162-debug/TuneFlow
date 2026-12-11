@@ -84,3 +84,9 @@ class AuthUserResponse(BaseModel):
     display_name: str
     role: Literal["listener", "admin"]
     created_at: datetime
+
+
+class CsrfTokenResponse(BaseModel):
+    """Signed context-bound CSRF token returned by GET /api/v1/auth/csrf."""
+
+    csrf_token: str

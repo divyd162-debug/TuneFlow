@@ -267,28 +267,33 @@ def test_production_requires_strong_media_signing_secret(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("MEDIA_SIGNING_SECRET", raising=False)
+    prod_base: dict[str, object] = {
+        "app_env": "production",
+        "frontend_origin": "https://app.tuneflow.app",
+        "csrf_secret": "y" * 32,
+    }
 
     # Missing or blank secret in production
     with pytest.raises(ValidationError):
         Settings(app_env="production")
 
     with pytest.raises(ValidationError):
-        Settings(app_env="production", media_signing_secret="")
+        Settings(**prod_base, media_signing_secret="")  # type: ignore[arg-type]
 
     with pytest.raises(ValidationError):
-        Settings(app_env="production", media_signing_secret="   ")
+        Settings(**prod_base, media_signing_secret="   ")  # type: ignore[arg-type]
 
     # Insufficient-length secret (< 32 bytes)
     with pytest.raises(ValidationError):
-        Settings(app_env="production", media_signing_secret="too-short")
+        Settings(**prod_base, media_signing_secret="too-short")  # type: ignore[arg-type]
 
     with pytest.raises(ValidationError):
-        Settings(app_env="production", media_signing_secret="a" * 31)
+        Settings(**prod_base, media_signing_secret="a" * 31)  # type: ignore[arg-type]
 
     # Valid >= 32-byte secrets
-    valid = Settings(app_env="production", media_signing_secret="x" * 32)
+    valid = Settings(**prod_base, media_signing_secret="x" * 32)  # type: ignore[arg-type]
     assert len(valid.media_signing_secret.encode("utf-8")) == 32
 
     generated = secrets.token_urlsafe(32)
-    valid_generated = Settings(app_env="production", media_signing_secret=generated)
+    valid_generated = Settings(**prod_base, media_signing_secret=generated)  # type: ignore[arg-type]
     assert len(valid_generated.media_signing_secret.encode("utf-8")) >= 32

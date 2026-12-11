@@ -1,7 +1,6 @@
 import json
 import uuid
 from typing import Annotated
-from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,6 +13,7 @@ from app.core.rate_limit import (
     build_rate_limit_response,
     resolve_client_ip,
 )
+from app.core.security import validate_origin_and_referer
 from app.modules.catalog.repository import CatalogRepository
 from app.modules.media.interface import MediaStorage
 from app.modules.media.local import LocalStorage
@@ -21,31 +21,6 @@ from app.modules.playback.schemas import PlaybackUrlResponse
 from app.modules.playback.service import PlaybackService
 
 router = APIRouter(tags=["playback"])
-
-
-def _normalize_origin(raw_url: str) -> str:
-    """Extract normalized `scheme://host[:port]` or sentinel for invalid/null origins."""
-    stripped = raw_url.strip()
-    if not stripped or stripped.lower() == "null":
-        return "null"
-    parsed = urlsplit(stripped)
-    if not parsed.scheme or not parsed.netloc:
-        return "invalid"
-    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
-
-
-def _validate_origin_and_referer(request: Request, frontend_origin: str) -> None:
-    """Enforce Origin/Referer matching FRONTEND_ORIGIN when present; reject `Origin: null`."""
-    expected = _normalize_origin(frontend_origin)
-    origin_header = request.headers.get("origin")
-    if origin_header is not None:
-        if _normalize_origin(origin_header) != expected:
-            raise AppError(403, "origin_not_allowed", "Untrusted request origin")
-        return
-
-    referer_header = request.headers.get("referer")
-    if referer_header is not None and _normalize_origin(referer_header) != expected:
-        raise AppError(403, "origin_not_allowed", "Untrusted request referer")
 
 
 async def _validate_json_request_body(request: Request) -> None:
@@ -116,7 +91,7 @@ async def create_playback_url(
 ) -> PlaybackUrlResponse | Response:
     """Issue a short-lived signed playback URL for a published track."""
     settings = get_settings()
-    _validate_origin_and_referer(request, settings.frontend_origin)
+    validate_origin_and_referer(request, settings.frontend_origin)
     await _validate_json_request_body(request)
 
     client_ip = resolve_client_ip(request, settings.trusted_proxy_ips)
