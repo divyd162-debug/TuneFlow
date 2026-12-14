@@ -271,6 +271,7 @@ def test_production_requires_strong_media_signing_secret(
         "app_env": "production",
         "frontend_origin": "https://app.tuneflow.app",
         "csrf_secret": "y" * 32,
+        "rate_limit_key_secret": "z" * 32,
     }
 
     # Missing or blank secret in production

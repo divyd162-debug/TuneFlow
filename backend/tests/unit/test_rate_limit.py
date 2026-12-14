@@ -1,9 +1,16 @@
 import asyncio
+import tracemalloc
 from types import SimpleNamespace
 
 from starlette.datastructures import Headers
 
-from app.core.rate_limit import SlidingWindowRateLimiter, resolve_client_ip
+from app.core.rate_limit import (
+    SlidingWindowRateLimiter,
+    compute_account_rate_limit_key,
+    compute_limiter_bucket_budgets,
+    normalize_rate_limit_ip,
+    resolve_client_ip,
+)
 
 
 def _make_request(
@@ -144,3 +151,84 @@ async def test_sliding_window_concurrent_burst_enforces_exact_limit() -> None:
     blocked_count = sum(1 for r in results if not r.allowed)
     assert allowed_count == 5
     assert blocked_count == 7
+
+
+def test_normalize_rate_limit_ip_ipv4_ipv6_and_loopback() -> None:
+    assert normalize_rate_limit_ip("203.0.113.10") == "203.0.113.10"
+    assert normalize_rate_limit_ip("::1") == "::1"
+    assert normalize_rate_limit_ip("::ffff:192.0.2.5") == "192.0.2.5"
+    assert normalize_rate_limit_ip("2001:db8:abcd:1234::1") == "2001:db8:abcd:1234::/64"
+    assert normalize_rate_limit_ip("2001:db8:abcd:1234:ffff::99") == "2001:db8:abcd:1234::/64"
+    assert normalize_rate_limit_ip("2001:db8:abcd:1235::1") == "2001:db8:abcd:1235::/64"
+    assert normalize_rate_limit_ip("unknown") == "unknown"
+
+
+def test_compute_account_rate_limit_key_hides_plaintext_email() -> None:
+    k1 = compute_account_rate_limit_key(
+        client_ip="203.0.113.10",
+        normalized_email="alice@example.com",
+        secret="secret-key-one-123456789012345678",
+    )
+    k2 = compute_account_rate_limit_key(
+        client_ip="203.0.113.10",
+        normalized_email="alice@example.com",
+        secret="secret-key-two-123456789012345678",
+    )
+    assert "alice@example.com" not in k1
+    assert k1 != k2
+    assert k1.startswith("login:ip_acct:203.0.113.10:")
+
+
+async def test_sliding_window_max_buckets_preserves_active_buckets_and_recovers() -> None:
+    now = 500.0
+    limiter = SlidingWindowRateLimiter(
+        max_requests=2,
+        window_seconds=60,
+        clock=lambda: now,
+        prune_every=100,
+        max_buckets=3,
+    )
+
+    # Fill 3 active buckets; abuse ip1 to trigger 429 limit
+    assert (await limiter.check("ip1")).allowed is True
+    assert (await limiter.check("ip1")).allowed is True
+    assert (await limiter.check("ip2")).allowed is True
+    assert (await limiter.check("ip3")).allowed is True
+    assert limiter.active_bucket_count == 3
+
+    # Unseen ip4 hits capacity -> fails closed (capacity_exhausted=True) WITHOUT evicting ip1..ip3
+    exhausted = await limiter.check("ip4")
+    assert exhausted.allowed is False
+    assert exhausted.capacity_exhausted is True
+    assert exhausted.retry_after_seconds == 60
+    assert limiter.active_bucket_count == 3
+
+    # Existing abused ip1 MUST still be throttled (429, capacity_exhausted=False)
+    ip1_again = await limiter.check("ip1")
+    assert ip1_again.allowed is False
+    assert ip1_again.capacity_exhausted is False
+
+    # Advance past 60s window -> stale buckets prune cleanly and ip4 succeeds
+    now = 561.0
+    recovered = await limiter.check("ip4")
+    assert recovered.allowed is True
+    assert recovered.capacity_exhausted is False
+    assert limiter.active_bucket_count == 1
+
+
+async def test_aggregate_bucket_budget_and_memory_footprint() -> None:
+    budgets = compute_limiter_bucket_budgets(20_000)
+    assert sum(budgets.values()) == 20_000
+
+    limiter = SlidingWindowRateLimiter(max_requests=10, window_seconds=60, max_buckets=1000)
+    tracemalloc.start()
+    try:
+        for i in range(1000):
+            await limiter.check(f"login:ip:198.51.{i // 256}.{i % 256}")
+        current_bytes, _peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    # Verify per-bucket memory stays bounded so 20,000 aggregate buckets stay << 100 MiB headroom
+    projected_20k_mib = (current_bytes * 20) / (1024 * 1024)
+    assert projected_20k_mib < 50.0

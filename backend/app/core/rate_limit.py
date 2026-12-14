@@ -9,6 +9,8 @@ Note on MVP deployment:
 """
 
 import asyncio
+import hashlib
+import hmac
 import ipaddress
 import math
 import time
@@ -16,13 +18,14 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from fastapi import Request
+from fastapi import Request, status
 from fastapi.responses import JSONResponse
 
 from app.core.errors import build_error_response
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+DEFAULT_MAX_BUCKETS = 4000
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +34,7 @@ class RateLimitDecision:
 
     allowed: bool
     retry_after_seconds: int = 0
+    capacity_exhausted: bool = False
 
 
 def build_rate_limit_response(retry_after_seconds: int) -> JSONResponse:
@@ -42,6 +46,70 @@ def build_rate_limit_response(retry_after_seconds: int) -> JSONResponse:
     )
     response.headers["Retry-After"] = str(max(1, retry_after_seconds))
     return response
+
+
+def build_rate_limit_busy_response(retry_after_seconds: int) -> JSONResponse:
+    """Build a 503 Service Unavailable response when rate-limiter capacity is exhausted."""
+    response = build_error_response(
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+        "auth_service_busy",
+        "Authentication service is temporarily busy. Please try again later.",
+    )
+    response.headers["Retry-After"] = str(max(1, retry_after_seconds))
+    return response
+
+
+def normalize_rate_limit_ip(raw_ip: str) -> str:
+    """Normalize client IP for rate-limit buckets: IPv4 /32, ::1 exact, IPv6 /64."""
+    stripped = raw_ip.strip()
+    if not stripped or stripped == "unknown":
+        return "unknown"
+    try:
+        ip_obj = ipaddress.ip_address(stripped)
+    except ValueError:
+        return "unknown"
+
+    if isinstance(ip_obj, ipaddress.IPv4Address):
+        return str(ip_obj)
+    if ip_obj.ipv4_mapped is not None:
+        return str(ip_obj.ipv4_mapped)
+    if ip_obj.is_loopback:
+        return "::1"
+
+    subnet = ipaddress.IPv6Network(f"{ip_obj}/64", strict=False)
+    return f"{subnet.network_address}/64"
+
+
+def compute_account_rate_limit_key(
+    *,
+    client_ip: str,
+    normalized_email: str,
+    secret: str,
+) -> str:
+    """Derive a privacy-preserving IP + HMAC-SHA256 email rate-limit bucket key."""
+    digest = hmac.new(
+        secret.encode("utf-8"),
+        normalized_email.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:24]
+    return f"login:ip_acct:{client_ip}:{digest}"
+
+
+def compute_limiter_bucket_budgets(total_buckets: int) -> dict[str, int]:
+    """Partition aggregate worker bucket capacity cleanly across all limiters."""
+    weights = {
+        "login_ip": 0.20,
+        "login_acct": 0.30,
+        "register_ip": 0.15,
+        "logout_ip": 0.05,
+        "csrf_ip": 0.15,
+        "playback_ip": 0.15,
+    }
+    budgets = {name: max(1, int(total_buckets * weight)) for name, weight in weights.items()}
+    remainder = total_buckets - sum(budgets.values())
+    if remainder > 0:
+        budgets["login_acct"] += remainder
+    return budgets
 
 
 def _parse_trusted_networks(entries: Sequence[str]) -> list[IPNetwork]:
@@ -178,7 +246,7 @@ def resolve_client_ip(request: Request, trusted_proxy_ips: Sequence[str]) -> str
 
 
 class SlidingWindowRateLimiter:
-    """Concurrency-safe, in-memory per-IP sliding-window rate limiter."""
+    """Concurrency-safe, bounded-memory sliding-window rate limiter."""
 
     def __init__(
         self,
@@ -186,14 +254,18 @@ class SlidingWindowRateLimiter:
         window_seconds: int = 60,
         clock: Callable[[], float] = time.monotonic,
         prune_every: int = 128,
+        max_buckets: int = DEFAULT_MAX_BUCKETS,
     ) -> None:
         if max_requests <= 0:
             raise ValueError("max_requests must be positive")
         if window_seconds <= 0:
             raise ValueError("window_seconds must be positive")
+        if max_buckets <= 0:
+            raise ValueError("max_buckets must be positive")
 
         self.max_requests = max_requests
         self.window_seconds = window_seconds
+        self.max_buckets = max_buckets
         self._clock = clock
         self._prune_every = max(1, prune_every)
         self._checks_since_prune = 0
@@ -213,8 +285,17 @@ class SlidingWindowRateLimiter:
         for key in stale_keys:
             del self._buckets[key]
 
+    def _earliest_expiry_retry_after(self, now: float) -> int:
+        earliest_retry = self.window_seconds
+        for bucket in self._buckets.values():
+            if bucket:
+                wait_seconds = math.ceil((bucket[0] + self.window_seconds) - now)
+                if wait_seconds < earliest_retry:
+                    earliest_retry = wait_seconds
+        return max(1, min(self.window_seconds, earliest_retry))
+
     async def check(self, client_key: str) -> RateLimitDecision:
-        """Record a request for `client_key` if under limit, or return Retry-After."""
+        """Record a request for `client_key`, enforce active limits, or fail closed on capacity."""
         now = self._clock()
         cutoff = now - self.window_seconds
 
@@ -226,6 +307,15 @@ class SlidingWindowRateLimiter:
 
             bucket = self._buckets.get(client_key)
             if bucket is None:
+                if len(self._buckets) >= self.max_buckets:
+                    self._prune_stale_buckets(cutoff)
+                    if len(self._buckets) >= self.max_buckets:
+                        # Never evict active buckets for unseen keys; fail closed cleanly.
+                        return RateLimitDecision(
+                            allowed=False,
+                            retry_after_seconds=self._earliest_expiry_retry_after(now),
+                            capacity_exhausted=True,
+                        )
                 bucket = deque()
                 self._buckets[client_key] = bucket
             else:

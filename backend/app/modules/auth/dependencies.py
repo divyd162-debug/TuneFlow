@@ -1,4 +1,7 @@
 import hmac
+import logging
+import time
+from dataclasses import dataclass
 from typing import Annotated
 
 from fastapi import Depends, Request, status
@@ -7,6 +10,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings, get_settings
 from app.core.database import get_db_session
 from app.core.errors import AppError
+from app.core.rate_limit import (
+    SlidingWindowRateLimiter,
+    compute_account_rate_limit_key,
+    compute_limiter_bucket_budgets,
+    normalize_rate_limit_ip,
+    resolve_client_ip,
+)
 from app.core.security import (
     CSRF_PREAUTH_CTX,
     CSRF_SESSION_CTX,
@@ -19,7 +29,19 @@ from app.models.user import User
 from app.modules.auth.repository import AuthRepository
 from app.modules.auth.service import AuthContext, AuthService
 
+logger = logging.getLogger(__name__)
 _AUTH_CTX_UNRESOLVED = object()
+
+
+@dataclass(frozen=True, slots=True)
+class AuthRateLimiters:
+    """Process-local auth sliding-window limiters sharing the worker bucket budget."""
+
+    login_ip: SlidingWindowRateLimiter
+    login_acct: SlidingWindowRateLimiter
+    register_ip: SlidingWindowRateLimiter
+    logout_ip: SlidingWindowRateLimiter
+    csrf_ip: SlidingWindowRateLimiter
 
 
 def get_protected_cookie_names(settings: Settings) -> set[str]:
@@ -59,6 +81,177 @@ def get_csrf_service(request: Request) -> CsrfService:
         )
         request.app.state.csrf_service = service
     return service
+
+
+def get_auth_rate_limiters(request: Request) -> AuthRateLimiters:
+    """Return the per-app-instance auth rate limiters with bounded aggregate buckets."""
+    limiters: AuthRateLimiters | None = getattr(request.app.state, "auth_rate_limiters", None)
+    if limiters is None:
+        settings = get_settings()
+        clock = getattr(request.app.state, "rate_limit_clock", time.monotonic)
+        budgets = compute_limiter_bucket_budgets(settings.rate_limit_max_total_buckets)
+        limiters = AuthRateLimiters(
+            login_ip=SlidingWindowRateLimiter(
+                max_requests=settings.auth_login_ip_rate_limit,
+                window_seconds=settings.auth_login_ip_window_seconds,
+                clock=clock,
+                max_buckets=budgets["login_ip"],
+            ),
+            login_acct=SlidingWindowRateLimiter(
+                max_requests=settings.auth_login_account_rate_limit,
+                window_seconds=settings.auth_login_account_window_seconds,
+                clock=clock,
+                max_buckets=budgets["login_acct"],
+            ),
+            register_ip=SlidingWindowRateLimiter(
+                max_requests=settings.auth_register_ip_rate_limit,
+                window_seconds=settings.auth_register_ip_window_seconds,
+                clock=clock,
+                max_buckets=budgets["register_ip"],
+            ),
+            logout_ip=SlidingWindowRateLimiter(
+                max_requests=settings.auth_logout_ip_rate_limit,
+                window_seconds=settings.auth_logout_ip_window_seconds,
+                clock=clock,
+                max_buckets=budgets["logout_ip"],
+            ),
+            csrf_ip=SlidingWindowRateLimiter(
+                max_requests=settings.auth_csrf_ip_rate_limit,
+                window_seconds=settings.auth_csrf_ip_window_seconds,
+                clock=clock,
+                max_buckets=budgets["csrf_ip"],
+            ),
+        )
+        request.app.state.auth_rate_limiters = limiters
+    return limiters
+
+
+async def _enforce_rate_limit(
+    limiter: SlidingWindowRateLimiter,
+    *,
+    bucket_key: str,
+    scope: str,
+) -> None:
+    try:
+        decision = await limiter.check(bucket_key)
+    except Exception as exc:
+        logger.warning("Rate limiter failure on scope=%s: %s", scope, type(exc).__name__)
+        raise AppError(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "auth_service_busy",
+            "Authentication service is temporarily busy. Please try again later.",
+            headers={"Retry-After": "5"},
+        ) from exc
+
+    if decision.allowed:
+        return
+
+    retry_headers = {"Retry-After": str(max(1, decision.retry_after_seconds))}
+    if decision.capacity_exhausted:
+        logger.warning(
+            "Rate limit capacity exhausted on scope=%s retry_after=%s",
+            scope,
+            retry_headers["Retry-After"],
+        )
+        raise AppError(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "auth_service_busy",
+            "Authentication service is temporarily busy. Please try again later.",
+            headers=retry_headers,
+        )
+
+    logger.warning(
+        "Rate limit exceeded on scope=%s retry_after=%s",
+        scope,
+        retry_headers["Retry-After"],
+    )
+    raise AppError(
+        status.HTTP_429_TOO_MANY_REQUESTS,
+        "rate_limit_exceeded",
+        "Rate limit exceeded. Please try again later.",
+        headers=retry_headers,
+    )
+
+
+def _resolved_ip_bucket(request: Request, settings: Settings) -> str:
+    return normalize_rate_limit_ip(resolve_client_ip(request, settings.trusted_proxy_ips))
+
+
+async def require_login_ip_rate_limit(
+    request: Request,
+    limiters: Annotated[AuthRateLimiters, Depends(get_auth_rate_limiters)],
+) -> None:
+    """Enforce per-IP sliding-window limit on POST /auth/login before session/CSRF checks."""
+    settings = get_settings()
+    ip_bucket = _resolved_ip_bucket(request, settings)
+    await _enforce_rate_limit(
+        limiters.login_ip,
+        bucket_key=f"login:ip:{ip_bucket}",
+        scope="login_ip",
+    )
+
+
+async def enforce_login_account_rate_limit(
+    request: Request,
+    *,
+    normalized_email: str,
+) -> None:
+    """Enforce per-IP + HMAC-email limit after normalization and before AuthService/Argon2."""
+    settings = get_settings()
+    limiters = get_auth_rate_limiters(request)
+    ip_bucket = _resolved_ip_bucket(request, settings)
+    key = compute_account_rate_limit_key(
+        client_ip=ip_bucket,
+        normalized_email=normalized_email,
+        secret=settings.rate_limit_key_secret,
+    )
+    await _enforce_rate_limit(
+        limiters.login_acct,
+        bucket_key=key,
+        scope="login_account",
+    )
+
+
+async def require_register_ip_rate_limit(
+    request: Request,
+    limiters: Annotated[AuthRateLimiters, Depends(get_auth_rate_limiters)],
+) -> None:
+    """Enforce per-IP sliding-window limit on POST /auth/register before session/CSRF checks."""
+    settings = get_settings()
+    ip_bucket = _resolved_ip_bucket(request, settings)
+    await _enforce_rate_limit(
+        limiters.register_ip,
+        bucket_key=f"register:ip:{ip_bucket}",
+        scope="register_ip",
+    )
+
+
+async def require_logout_ip_rate_limit(
+    request: Request,
+    limiters: Annotated[AuthRateLimiters, Depends(get_auth_rate_limiters)],
+) -> None:
+    """Enforce per-IP sliding-window limit on POST /auth/logout before session/CSRF checks."""
+    settings = get_settings()
+    ip_bucket = _resolved_ip_bucket(request, settings)
+    await _enforce_rate_limit(
+        limiters.logout_ip,
+        bucket_key=f"logout:ip:{ip_bucket}",
+        scope="logout_ip",
+    )
+
+
+async def require_csrf_ip_rate_limit(
+    request: Request,
+    limiters: Annotated[AuthRateLimiters, Depends(get_auth_rate_limiters)],
+) -> None:
+    """Enforce per-IP sliding-window limit on GET /auth/csrf before session lookup/minting."""
+    settings = get_settings()
+    ip_bucket = _resolved_ip_bucket(request, settings)
+    await _enforce_rate_limit(
+        limiters.csrf_ip,
+        bucket_key=f"csrf:ip:{ip_bucket}",
+        scope="csrf_ip",
+    )
 
 
 def get_auth_service(
@@ -165,3 +358,16 @@ async def get_current_user(
 ) -> User:
     """Return the authenticated User ORM entity."""
     return auth_ctx.user
+
+
+async def require_admin(
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> User:
+    """Require an active authenticated administrator account."""
+    if current_user.role != "admin":
+        raise AppError(
+            status.HTTP_403_FORBIDDEN,
+            "forbidden",
+            "Administrator privileges required",
+        )
+    return current_user

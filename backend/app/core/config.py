@@ -9,6 +9,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
 _PLACEHOLDER_CSRF_SECRET = "replace_with_random_32_byte_hex_secret"
+_PLACEHOLDER_RATE_LIMIT_SECRET = "replace_with_random_32_byte_rate_limit_secret"
 
 
 class Settings(BaseSettings):
@@ -46,6 +47,20 @@ class Settings(BaseSettings):
     preauth_nonce_cookie_name: str = "tuneflow_preauth_nonce"
     csrf_secret: str = ""
     csrf_token_ttl_seconds: int = 3600
+
+    rate_limit_key_secret: str = ""
+    auth_login_ip_rate_limit: int = 10
+    auth_login_ip_window_seconds: int = 60
+    auth_login_account_rate_limit: int = 5
+    auth_login_account_window_seconds: int = 900
+    auth_register_ip_rate_limit: int = 5
+    auth_register_ip_window_seconds: int = 900
+    auth_logout_ip_rate_limit: int = 10
+    auth_logout_ip_window_seconds: int = 60
+    auth_csrf_ip_rate_limit: int = 60
+    auth_csrf_ip_window_seconds: int = 60
+    # Aggregate bucket ceiling across all single-worker rate limiters (~20 MiB RAM peak).
+    rate_limit_max_total_buckets: int = 20_000
 
     password_hasher: Literal["argon2"] = "argon2"
     argon2_time_cost: int = 3
@@ -153,6 +168,50 @@ class Settings(BaseSettings):
                 "CSRF_SECRET is unset/placeholder; generated ephemeral per-process secret for %s",
                 self.app_env,
             )
+
+        self.rate_limit_key_secret = self.rate_limit_key_secret.strip()
+        if self.app_env == "production":
+            if (
+                self.rate_limit_key_secret
+                in {_PLACEHOLDER_RATE_LIMIT_SECRET, _PLACEHOLDER_CSRF_SECRET}
+                or len(self.rate_limit_key_secret.encode("utf-8")) < 32
+            ):
+                raise ValueError(
+                    "RATE_LIMIT_KEY_SECRET must be configured, non-placeholder, "
+                    "and at least 32 bytes in production"
+                )
+            if self.rate_limit_key_secret == self.csrf_secret:
+                raise ValueError("RATE_LIMIT_KEY_SECRET must differ from CSRF_SECRET")
+        elif not self.rate_limit_key_secret or self.rate_limit_key_secret in {
+            _PLACEHOLDER_RATE_LIMIT_SECRET,
+            _PLACEHOLDER_CSRF_SECRET,
+        }:
+            self.rate_limit_key_secret = secrets.token_urlsafe(32)
+            while self.rate_limit_key_secret == self.csrf_secret:
+                self.rate_limit_key_secret = secrets.token_urlsafe(32)
+            logger.warning(
+                "RATE_LIMIT_KEY_SECRET unset/placeholder; generated ephemeral secret for %s",
+                self.app_env,
+            )
+        elif self.rate_limit_key_secret == self.csrf_secret:
+            raise ValueError("RATE_LIMIT_KEY_SECRET must differ from CSRF_SECRET")
+
+        for attr_name in (
+            "auth_login_ip_rate_limit",
+            "auth_login_ip_window_seconds",
+            "auth_login_account_rate_limit",
+            "auth_login_account_window_seconds",
+            "auth_register_ip_rate_limit",
+            "auth_register_ip_window_seconds",
+            "auth_logout_ip_rate_limit",
+            "auth_logout_ip_window_seconds",
+            "auth_csrf_ip_rate_limit",
+            "auth_csrf_ip_window_seconds",
+        ):
+            if getattr(self, attr_name) <= 0:
+                raise ValueError(f"{attr_name.upper()} must be positive")
+        if self.rate_limit_max_total_buckets < 60:
+            raise ValueError("RATE_LIMIT_MAX_TOTAL_BUCKETS must be >= 60")
 
         return self
 

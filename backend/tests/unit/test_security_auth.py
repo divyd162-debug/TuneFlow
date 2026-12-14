@@ -1,6 +1,7 @@
 import asyncio
 import threading
 import time
+import uuid
 
 import argon2
 import pytest
@@ -15,6 +16,8 @@ from app.core.security import (
     normalize_email,
     normalize_origin,
 )
+from app.models.user import User
+from app.modules.auth.dependencies import require_admin
 
 
 def _fast_hasher() -> argon2.PasswordHasher:
@@ -296,12 +299,14 @@ async def test_argon2_runs_off_event_loop() -> None:
 def test_settings_production_cookie_and_argon2_validation() -> None:
     valid_secret = "a" * 32
     valid_csrf = "b" * 32
+    valid_rl_secret = "c" * 32
 
     with pytest.raises(ValueError, match="SESSION_COOKIE_SECURE"):
         Settings(
             app_env="production",
             media_signing_secret=valid_secret,
             csrf_secret=valid_csrf,
+            rate_limit_key_secret=valid_rl_secret,
             frontend_origin="https://app.tuneflow.app",
             session_cookie_secure=False,
         )
@@ -311,6 +316,7 @@ def test_settings_production_cookie_and_argon2_validation() -> None:
             app_env="production",
             media_signing_secret=valid_secret,
             csrf_secret=valid_csrf,
+            rate_limit_key_secret=valid_rl_secret,
             frontend_origin="http://app.tuneflow.app",
         )
 
@@ -329,8 +335,30 @@ def test_settings_production_cookie_and_argon2_validation() -> None:
             app_env="production",
             media_signing_secret=valid_secret,
             csrf_secret="replace_with_random_32_byte_hex_secret",
+            rate_limit_key_secret=valid_rl_secret,
             frontend_origin="https://app.tuneflow.app",
         )
+
+    with pytest.raises(ValueError, match="RATE_LIMIT_KEY_SECRET"):
+        Settings(
+            app_env="production",
+            media_signing_secret=valid_secret,
+            csrf_secret=valid_csrf,
+            rate_limit_key_secret="short",
+            frontend_origin="https://app.tuneflow.app",
+        )
+
+    with pytest.raises(ValueError, match="RATE_LIMIT_KEY_SECRET must differ"):
+        Settings(
+            app_env="production",
+            media_signing_secret=valid_secret,
+            csrf_secret=valid_csrf,
+            rate_limit_key_secret=valid_csrf,
+            frontend_origin="https://app.tuneflow.app",
+        )
+
+    with pytest.raises(ValueError, match="RATE_LIMIT_MAX_TOTAL_BUCKETS"):
+        Settings(rate_limit_max_total_buckets=10)
 
     with pytest.raises(ValueError, match="distinct"):
         Settings(csrf_cookie_name="tuneflow_session")
@@ -342,6 +370,7 @@ def test_settings_production_cookie_and_argon2_validation() -> None:
         app_env="production",
         media_signing_secret=valid_secret,
         csrf_secret=valid_csrf,
+        rate_limit_key_secret=valid_rl_secret,
         frontend_origin="HTTPS://APP.TuneFlow.app",
     )
     assert prod_default_settings.session_cookie_secure is True
@@ -351,10 +380,37 @@ def test_settings_production_cookie_and_argon2_validation() -> None:
         app_env="production",
         media_signing_secret=valid_secret,
         csrf_secret=valid_csrf,
+        rate_limit_key_secret=valid_rl_secret,
         frontend_origin="https://app.tuneflow.app",
         session_cookie_secure=True,
     )
     assert prod_settings.session_cookie_secure is True
+
+
+async def test_require_admin_dependency_unit() -> None:
+    listener = User(
+        id=uuid.uuid4(),
+        email="listener@example.com",
+        password_hash="hash",
+        display_name="Listener",
+        role="listener",
+        is_active=True,
+    )
+    admin = User(
+        id=uuid.uuid4(),
+        email="admin@example.com",
+        password_hash="hash",
+        display_name="Admin",
+        role="admin",
+        is_active=True,
+    )
+
+    with pytest.raises(AppError) as exc_info:
+        await require_admin(listener)
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.code == "forbidden"
+
+    assert await require_admin(admin) is admin
 
 
 def test_normalize_origin_rules() -> None:

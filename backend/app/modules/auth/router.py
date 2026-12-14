@@ -19,13 +19,18 @@ from app.core.security import (
 )
 from app.models.user import User
 from app.modules.auth.dependencies import (
+    enforce_login_account_rate_limit,
     get_auth_service,
     get_csrf_service,
     get_current_user,
     get_optional_auth_context,
     get_protected_cookie_names,
     require_csrf,
+    require_csrf_ip_rate_limit,
+    require_login_ip_rate_limit,
+    require_logout_ip_rate_limit,
     require_origin_and_referer,
+    require_register_ip_rate_limit,
 )
 from app.modules.auth.schemas import (
     AuthUserResponse,
@@ -68,7 +73,11 @@ def _issue_session_cookies(
     )
 
 
-@router.get("/csrf", response_model=CsrfTokenResponse)
+@router.get(
+    "/csrf",
+    response_model=CsrfTokenResponse,
+    dependencies=[Depends(require_csrf_ip_rate_limit)],
+)
 async def get_csrf_token(
     request: Request,
     response: Response,
@@ -146,7 +155,11 @@ async def get_csrf_token(
     "/register",
     status_code=status.HTTP_201_CREATED,
     response_model=AuthUserResponse,
-    dependencies=[Depends(require_origin_and_referer), Depends(require_csrf)],
+    dependencies=[
+        Depends(require_origin_and_referer),
+        Depends(require_register_ip_rate_limit),
+        Depends(require_csrf),
+    ],
 )
 async def register(
     payload: RegisterRequest,
@@ -171,7 +184,11 @@ async def register(
 @router.post(
     "/login",
     response_model=AuthUserResponse,
-    dependencies=[Depends(require_origin_and_referer), Depends(require_csrf)],
+    dependencies=[
+        Depends(require_origin_and_referer),
+        Depends(require_login_ip_rate_limit),
+        Depends(require_csrf),
+    ],
 )
 async def login(
     payload: LoginRequest,
@@ -181,6 +198,7 @@ async def login(
     csrf_service: Annotated[CsrfService, Depends(get_csrf_service)],
 ) -> AuthUserResponse:
     """Authenticate credentials, rotate current browser session, and rotate CSRF context."""
+    await enforce_login_account_rate_limit(request, normalized_email=payload.email)
     settings = get_settings()
     existing_token = request.cookies.get(settings.session_cookie_name)
     result = await service.login(payload, existing_session_token=existing_token)
@@ -196,7 +214,11 @@ async def login(
 @router.post(
     "/logout",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_origin_and_referer), Depends(require_csrf)],
+    dependencies=[
+        Depends(require_origin_and_referer),
+        Depends(require_logout_ip_rate_limit),
+        Depends(require_csrf),
+    ],
 )
 async def logout(
     request: Request,

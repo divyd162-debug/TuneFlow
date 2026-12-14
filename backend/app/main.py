@@ -11,7 +11,7 @@ from app.api.v1.router import api_v1_router
 from app.core.config import get_settings
 from app.core.database import engine
 from app.core.errors import register_exception_handlers
-from app.core.logging import configure_logging, request_id_ctx
+from app.core.logging import configure_logging, install_sensitive_data_filters, request_id_ctx
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +65,7 @@ def create_app() -> FastAPI:
 
     register_exception_handlers(app)
     app.include_router(api_v1_router, prefix=settings.api_v1_prefix)
+    install_sensitive_data_filters()
     return app
 
 

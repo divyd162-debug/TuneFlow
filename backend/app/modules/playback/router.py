@@ -10,7 +10,9 @@ from app.core.database import get_db_session
 from app.core.errors import AppError
 from app.core.rate_limit import (
     SlidingWindowRateLimiter,
+    build_rate_limit_busy_response,
     build_rate_limit_response,
+    compute_limiter_bucket_budgets,
     resolve_client_ip,
 )
 from app.core.security import validate_origin_and_referer
@@ -50,9 +52,11 @@ def get_playback_rate_limiter(request: Request) -> SlidingWindowRateLimiter:
     )
     if limiter is None:
         settings = get_settings()
+        budgets = compute_limiter_bucket_budgets(settings.rate_limit_max_total_buckets)
         limiter = SlidingWindowRateLimiter(
             max_requests=settings.playback_rate_limit_per_minute,
             window_seconds=60,
+            max_buckets=budgets["playback_ip"],
         )
         request.app.state.playback_rate_limiter = limiter
     return limiter
@@ -97,6 +101,8 @@ async def create_playback_url(
     client_ip = resolve_client_ip(request, settings.trusted_proxy_ips)
     decision = await limiter.check(client_ip)
     if not decision.allowed:
+        if decision.capacity_exhausted:
+            return build_rate_limit_busy_response(decision.retry_after_seconds)
         return build_rate_limit_response(decision.retry_after_seconds)
 
     return await service.create_playback_url(track_id)
