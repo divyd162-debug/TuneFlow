@@ -1,6 +1,7 @@
 import { defineConfig, devices } from "@playwright/test";
 
 const baseURL = process.env.PLAYWRIGHT_BASE_URL ?? "http://localhost:5173";
+const disableWebServer = Boolean(process.env.CI || process.env.PLAYWRIGHT_SKIP_WEBSERVER);
 
 export default defineConfig({
   testDir: "./e2e",
@@ -26,14 +27,18 @@ export default defineConfig({
       name: "chromium",
       use: {
         ...devices["Desktop Chrome"],
+        launchOptions: {
+          args: ["--host-resolver-rules=MAP *.tuneflow.test 127.0.0.1"],
+        },
       },
     },
   ],
-  webServer: process.env.CI
+  webServer: disableWebServer
     ? undefined
     : [
         {
-          command: "cd ../backend && .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1",
+          command:
+            "cd ../backend && .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1",
           url: "http://127.0.0.1:8000/api/v1/health/ready",
           reuseExistingServer: true,
           timeout: 30_000,

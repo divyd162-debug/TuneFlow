@@ -184,7 +184,7 @@ jobs:
           done
           curl -fsS http://127.0.0.1:5173 >/dev/null
 
-          npx playwright test
+          npx playwright test e2e/player.spec.ts e2e/search.spec.ts
 
       - name: Upload Playwright failure artifacts
         if: failure()
@@ -197,3 +197,135 @@ jobs:
             frontend/test-results
             backend-e2e.log
             frontend-e2e.log
+
+  e2e-subdomain:
+    name: Separate-Subdomain Auth & Playback E2E
+    runs-on: ubuntu-latest
+    needs: [backend, frontend]
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: tuneflow_test
+          POSTGRES_USER: tuneflow
+          POSTGRES_PASSWORD: tuneflow_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tuneflow -d tuneflow_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      APP_ENV: test
+      DATABASE_URL: postgresql+psycopg://tuneflow:tuneflow_test_password@localhost:5432/tuneflow_test
+      FRONTEND_ORIGIN: http://app.tuneflow.test:5173
+      LOCAL_MEDIA_ROOT: ${{ github.workspace }}/data/media
+      PLAYBACK_RATE_LIMIT_PER_MINUTE: "100"
+      AUTH_LOGIN_IP_RATE_LIMIT: "40"
+      AUTH_REGISTER_IP_RATE_LIMIT: "40"
+      AUTH_LOGOUT_IP_RATE_LIMIT: "40"
+      AUTH_CSRF_IP_RATE_LIMIT: "120"
+      VITE_API_BASE_URL: http://api.tuneflow.test:8000/api/v1
+      PLAYWRIGHT_BASE_URL: http://app.tuneflow.test:5173
+      PLAYWRIGHT_API_BASE_URL: http://api.tuneflow.test:8000/api/v1
+      E2E_PYTHON_BIN: python
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure local subdomain host resolution
+        run: echo "127.0.0.1 app.tuneflow.test api.tuneflow.test app.localhost api.localhost" | sudo tee -a /etc/hosts >/dev/null
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip"
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Generate ephemeral E2E security secrets
+        run: |
+          python - <<'PY'
+          import os, secrets
+          media = secrets.token_urlsafe(32)
+          csrf = secrets.token_urlsafe(32)
+          rl = secrets.token_urlsafe(32)
+          for val in (media, csrf, rl):
+              print(f"::add-mask::{val}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"MEDIA_SIGNING_SECRET={media}\n")
+              fh.write(f"CSRF_SECRET={csrf}\n")
+              fh.write(f"RATE_LIMIT_KEY_SECRET={rl}\n")
+          PY
+
+      - name: Install FFmpeg & FFprobe (CI fixture tooling only)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Migrate, generate demo MP3s, and seed database
+        working-directory: backend
+        run: |
+          alembic upgrade head
+          python -m scripts.generate_demo_audio
+          python -m scripts.seed
+
+      - name: Install frontend dependencies, build subdomain bundle, and install Chromium
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+          npx playwright install --with-deps chromium
+
+      - name: Start FastAPI & Vite preview on subdomains and run full Playwright E2E
+        run: |
+          cd backend
+          uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 > ../backend-subdomain-e2e.log 2>&1 &
+          BACKEND_PID=$!
+          cd ../frontend
+          npx vite preview --host 127.0.0.1 --port 5173 --strictPort > ../frontend-subdomain-e2e.log 2>&1 &
+          FRONTEND_PID=$!
+          trap "kill $BACKEND_PID $FRONTEND_PID 2>/dev/null || true" EXIT
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://api.tuneflow.test:8000/api/v1/health/ready >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://api.tuneflow.test:8000/api/v1/health/ready
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://app.tuneflow.test:5173 >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://app.tuneflow.test:5173 >/dev/null
+
+          npx playwright test
+
+      - name: Upload subdomain Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-subdomain-e2e-artifacts
+          retention-days: 7
+          path: |
+            frontend/playwright-report
+            frontend/test-results
+            backend-subdomain-e2e.log
+            frontend-subdomain-e2e.log
