@@ -2,7 +2,7 @@
 
 TuneFlow is a self-hosted, modular-monolith music streaming platform built with FastAPI, PostgreSQL 16, React, TypeScript, and Vite. It delivers license-cleared MP3 audio streaming over HTTP Byte-Range requests, continuous SPA playback across route changes, and PostgreSQL Full-Text Search with weighted relevance ranking and transactional index synchronization.
 
-> **Current Status:** Milestones **M0–M3** implemented and verified locally (Foundation, Catalog Browse, Persistent Audio Playback, and PostgreSQL Full-Text Search). Milestones **M4–M8** (Authentication, User Libraries/Playlists, Cloudflare R2 Admin Uploads, Deployment) are planned on the roadmap and not yet implemented.
+> **Current Status:** Milestones **M0–M4** implemented and verified locally (Foundation, Catalog Browse, Persistent Audio Playback, PostgreSQL Full-Text Search, and Authentication, Sessions & Security Controls). Milestones **M5–M8** (User Libraries/Playlists, Cloudflare R2 Admin Uploads, Deployment) are planned on the roadmap and not yet implemented.
 
 ---
 
@@ -29,6 +29,7 @@ Independent and license-cleared music catalogs need reliable browser audio seeki
 - **Catalog & Visibility Rules (M1):** Public browsing across Home, Artists, Albums, Tracks, and Genres (`GET /api/v1/home`, `/tracks`, `/albums`, `/artists`, `/genres`). Multi-artist credits (`album_artists`, `track_artists`) are ordered and serialized. PostgreSQL `CHECK` constraints enforce complete licensing (`license_name`, `license_url`, `attribution`) and audio metadata (`duration_ms`, `size_bytes`, `audio_key`) before publishing. Draft and archived tracks—and albums/artists with zero published tracks—never appear in public endpoints.
 - **Persistent Audio & Byte-Range Streaming (M2):** Anonymous playback of published tracks via HMAC-signed capability URLs (`POST /api/v1/tracks/{track_id}/playback-url` + `GET`/`HEAD /api/v1/media/stream`) with strict `Origin` checks, rate limiting, path-traversal/symlink protection, and RFC 9110 `200`/`206`/`416` byte-range streaming.
 - **PostgreSQL Full-Text Search (M3):** Weighted `TSVECTOR` + `GIN` search across published tracks, albums, and artists (`GET /api/v1/search`), transactional search-vector updates, and a responsive `/search` UI with 300ms debouncing, URL sync, category tabs, and pagination.
+- **Authentication, Sessions & Security Controls (M4):** Argon2id password hashing (`max_concurrency=4`, thread-lifetime semaphore protection), canonical email validation (`0003_auth_constraints.py`), opaque 256-bit `HttpOnly` SHA-256 cookie sessions, signed context-bound Double-Submit CSRF (`GET /api/v1/auth/csrf`, `tuneflow_csrf`, `tuneflow_preauth_nonce`), strict `Origin`/`Referer` & exact-origin credentialed CORS, bounded IPv6-`/64`-aware rate limiting, server-side RBAC (`listener`/`admin` + `scripts/create_admin.py`), sensitive log redaction, `/login`, `/register`, `/account`, and separate-subdomain Playwright E2E coverage.
 
 ---
 
@@ -40,7 +41,7 @@ Independent and license-cleared music catalogs need reliable browser audio seeki
 | **Database** | PostgreSQL 16 (relational constraints, `TSVECTOR`, `GIN`, functional `text_pattern_ops` B-tree indexes) |
 | **Frontend** | React 19, TypeScript (`strict: true`), Vite 5, Tailwind CSS v4, React Router v7, TanStack Query v5, Zustand v5, Lucide icons |
 | **Testing & Quality** | Pytest (`pytest-asyncio`, `httpx`), Ruff, Mypy (`strict`), Vitest + React Testing Library, ESLint, Playwright (Chromium) |
-| **CI & Containers** | GitHub Actions (`backend`, `frontend`, `e2e` jobs), Docker Compose (`postgres:16-alpine`) |
+| **CI & Containers** | GitHub Actions (`backend`, `frontend`, `e2e`, `e2e-subdomain` jobs), Docker Compose (`postgres:16-alpine`) |
 
 ---
 
@@ -255,6 +256,9 @@ CI=1 npx playwright test --reporter=list
 - [M3 Architecture Specification](docs/m3-architecture.md)
 - [M3 Implementation Plan](docs/m3-implementation-plan.md)
 - [M3 Release Preparation Notes](docs/releases/m3.md)
+- [M4 Architecture Specification](docs/m4-architecture.md)
+- [M4 Release Notes](docs/releases/m4.md)
+- [M4.1 Argon2id 512 MiB Benchmark Report](docs/m4.1-benchmark-report.md)
 - [Implementation Roadmap (M0–M8)](docs/implementation-roadmap.md)
 - [Architecture Decisions (ADRs)](docs/architecture-decisions.md)
 - [Architecture Review](docs/architecture-review.md)
@@ -262,7 +266,6 @@ CI=1 npx playwright test --reporter=list
 - [Technical Blueprint](docs/TuneFlow_Technical_Blueprint.md)
 
 ### Future Roadmap
-- **M4:** Authentication, Cookie Sessions, Session-Bound CSRF & RBAC
 - **M5:** Library, Playlists & Best-Effort Listening History
 - **M6:** Cloudflare R2 Storage & Admin Media Upload Pipeline (`FFprobe`/`FFmpeg` + `Pillow`)
 - **M7–M8:** Full-Suite Hardening & Production Deployment

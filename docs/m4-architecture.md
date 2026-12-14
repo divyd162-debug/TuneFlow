@@ -1,12 +1,14 @@
 # TuneFlow — Milestone M4 Architecture: Authentication, Sessions & Security Controls
 
 **Milestone:** M4 — Authentication, Sessions & Security Controls
-**Baseline:** `main` @ `7be8c1a8b5407abe1373eb959db4833ecd88a31a` (M3 Release)
-**Status:** Planning (No Application Code Implemented Yet)
+**Baseline:** `main` @ `15a12e25b500b371a059f2ebbaee4727271231f6`
+**Status:** Complete (M4.1 + M4.2.1–M4.2.4 Implemented; Release Notes: [releases/m4.md](releases/m4.md))
 **References:**
 - [Implementation Roadmap](implementation-roadmap.md)
 - [Architecture Decisions (ADRs)](architecture-decisions.md)
 - [M4 Implementation Plan](m4-implementation-plan.md)
+- [M4.2 Implementation Plan](m4.2-implementation-plan.md)
+- [M4.1 Benchmark Report](m4.1-benchmark-report.md)
 - [Risk Register](risk-register.md)
 - [Technical Blueprint](TuneFlow_Technical_Blueprint.md)
 
@@ -206,14 +208,10 @@ To satisfy both the Double-Submit Cookie contract (`tuneflow_csrf` cookie + `X-C
    - `ctx_tag` is bound via a keyed HMAC digest (never exposing raw `session_id` or raw nonce in the client-visible token) of either:
      - `session:{session.id}` when authenticated, or
      - `preauth:{tuneflow_preauth_nonce}` when anonymous.
-2. **Cookies Set by `GET /api/v1/auth/csrf`:**
-   - **When anonymous:**
-     - `tuneflow_preauth_nonce`: random 128-bit URL-safe nonce, `HttpOnly=True`, `SameSite=Lax`, `Path=/`, `Secure` in production, host-only (no `Domain`), `Max-Age=3600`.
-     - `tuneflow_csrf`: signed pre-auth CSRF token, `HttpOnly=True`, `SameSite=Lax`, `Path=/`, `Secure` in production, host-only (no `Domain`), `Max-Age=3600`.
-     - JSON body: `{ "csrf_token": "<signed_token>" }`.
-   - **When authenticated:**
-     - `tuneflow_csrf`: signed session-bound CSRF token, `HttpOnly=True`, `SameSite=Lax`, `Path=/`, `Secure` in production, host-only (no `Domain`), `Max-Age=3600` (or session remaining TTL).
-     - JSON body: `{ "csrf_token": "<signed_token>" }`.
+2. **Cookies Returned by `GET /api/v1/auth/csrf` (Idempotent Across Tabs):**
+   - Inspects raw `Cookie` headers first (`detect_duplicate_cookies`); duplicate `tuneflow_session`, `tuneflow_csrf`, or `tuneflow_preauth_nonce` names are rejected (`403 csrf_invalid`).
+   - **When anonymous:** If a valid `tuneflow_preauth_nonce` AND matching unexpired `tuneflow_csrf` (`> 60s` remaining TTL) are already present, **reuses both** without rotating (preventing Tab 2 from invalidating Tab 1). Otherwise generates missing/invalid nonce (`128`-bit URL-safe) and mints a fresh `"p"` token. Both set `HttpOnly=True`, `SameSite=Lax`, `Path=/`, `Secure` in prod, host-only (no `Domain`), `Max-Age=3600`.
+   - **When authenticated:** If a valid unexpired `tuneflow_csrf` (`> 60s` remaining TTL) bound to `session:{session.id}` is already present, **reuses it** without overwriting the cookie; otherwise mints a fresh `"s"` token. Returns `{ "csrf_token": "<signed_token>" }` with `Cache-Control: no-store`.
 3. **Host-Only Cookies & Cross-Subdomain CSRF Token Delivery (`GET /auth/csrf`):**
    - Because `tuneflow_session`, `tuneflow_preauth_nonce`, and `tuneflow_csrf` omit the `Domain` attribute, browsers scope them strictly as **host-only cookies on the API origin** (for example, `api.tuneflow.app` or `localhost:8000` / `api.localhost:8000`).
    - Consequently, frontend JavaScript executing on a separate SPA subdomain (for example, `app.tuneflow.app` or `app.localhost:5173`) **cannot and must never attempt to** read `document.cookie` to inspect or extract `tuneflow_csrf`.
@@ -221,13 +219,13 @@ To satisfy both the Double-Submit Cookie contract (`tuneflow_csrf` cookie + `X-C
      1. The API sets the host-only `HttpOnly` cookie(s) (`tuneflow_preauth_nonce` + `tuneflow_csrf` when anonymous, or session-bound `tuneflow_csrf` when authenticated) on the API origin and returns `{ "csrf_token": "<signed_token>" }` in the JSON body.
      2. The SPA stores `csrf_token` **solely in JavaScript module memory** (never `localStorage`, `sessionStorage`, or `document.cookie`) and attaches it as the `X-CSRF-Token` header on unsafe methods (`POST`, `PUT`, `PATCH`, `DELETE`, except the route-specific `skipCsrf` exemption on `POST /tracks/{id}/playback-url`).
      3. The browser automatically attaches the API-host-only cookies (`tuneflow_csrf`, `tuneflow_preauth_nonce`, `tuneflow_session`) on subsequent `credentials: "include"` requests to the API origin.
-   - During validation, the server enforces **both** Double-Submit equality (`hmac.compare_digest(header_token, cookie_token)`) **and** HMAC-SHA256 signature + context binding (`session.id` or `tuneflow_preauth_nonce`).
+   - During validation, the server scans raw `Cookie` headers first (`detect_duplicate_cookies` rejecting duplicate protected cookie names), then enforces **both** Double-Submit equality (`hmac.compare_digest(header_token, cookie_token)`) **and** HMAC-SHA256 signature + DB-backed context binding (`session.id` via `get_optional_auth_context` for revocation safety, or `tuneflow_preauth_nonce` with 0 DB queries when anonymous).
 4. **Rotation on Auth State Changes (Login, Register & Logout):**
    - **On `POST /auth/register` and `POST /auth/login`:** Delete `tuneflow_preauth_nonce`, issue the new `tuneflow_session` cookie, and rotate `tuneflow_csrf` to a fresh **session-bound** token tied to the new `session.id`. Any prior pre-auth CSRF token or prior-session CSRF token is immediately invalidated (`403`) once the new session takes effect. Because the SPA cannot read the rotated host-only `tuneflow_csrf` cookie via `document.cookie`, `apiClient` immediately clears its in-memory `csrf_token` upon auth completion and fetches the rotated session-bound token via `GET /api/v1/auth/csrf` before the next unsafe request (or eagerly on auth mutation success).
    - **On `POST /auth/logout`:** Revoke the current session (`revoked_at = now_utc`), clear `tuneflow_session`, and **rotate/clear CSRF context** (clear the session-bound `tuneflow_csrf` and `tuneflow_preauth_nonce` cookies using matching `Path=/`, `SameSite=Lax`, `Secure`, `HttpOnly` attributes). Any replay of the previous session-bound CSRF token is rejected (`403`), and the SPA immediately resets its in-memory `csrf_token` so the next unauthenticated mutation fetches a fresh pre-auth pair via `GET /auth/csrf`.
 
 5. **Deployment Topology & SameSite Cookie Strategy:**
-   - **Required MVP Production Topology:** Deploy the SPA and FastAPI API on **same-site subdomains** (e.g., `https://tuneflow.app` and `https://api.tuneflow.app`) or behind a **same-origin reverse proxy** (e.g., `https://tuneflow.app` + `https://tuneflow.app/api/v1`). Under same-site/same-origin hosting (and on `localhost` ports in local dev), `SameSite=Lax`, `HttpOnly`, `Secure` (prod), `Path=/`, host-only (no `Domain` attribute) cookies are transmitted reliably by browsers on `fetch(..., { credentials: "include" })`.
+   - **Required MVP Production Topology:** Deploy the SPA and FastAPI API on **same-site subdomains** (**`https://app.tuneflow.app`** and **`https://api.tuneflow.app`**) or behind a **same-origin reverse proxy** (`https://app.tuneflow.app` + `https://app.tuneflow.app/api/v1`). For HTTP same-site subdomain Playwright E2E, use **`http://app.tuneflow.test:5173`** and **`http://api.tuneflow.test:8000`** (note: Chromium treats `app.localhost` and `api.localhost` as cross-site because `.localhost` lacks a registrable parent domain in RFC 6265bis, whereas `tuneflow.test` shares eTLD+1 identically to `tuneflow.app`). Under same-site/same-origin hosting (and on same-host `localhost`/`127.0.0.1` ports in local dev), `SameSite=Lax`, `HttpOnly`, `Secure` (prod), `Path=/`, host-only (no `Domain` attribute) cookies are transmitted reliably by browsers on `fetch(..., { credentials: "include" })`.
    - **Cross-Site Deployment Boundary:** Deploying the SPA and API on different registrable sites (e.g., `https://app.vercel.app` and `https://api.fly.dev`) is cross-site and blocks `SameSite=Lax` cookies on XHR/`fetch`. Any future cross-site deployment requires a **separately reviewed `SameSite=None; Secure` strategy** (with Safari/third-party cookie implications evaluated explicitly).
 
 6. **Strict Route-Specific Exemption (`POST /api/v1/tracks/{track_id}/playback-url`):**
@@ -241,7 +239,7 @@ To satisfy both the Double-Submit Cookie contract (`tuneflow_csrf` cookie + `X-C
   - Else if `Referer` header is present: normalize its `scheme://netloc`; reject any value not in `allowed_origins` with `403` (`origin_not_allowed`).
   - If neither `Origin` nor `Referer` is present: for CSRF-protected endpoints, the signed Double-Submit cookie + `X-CSRF-Token` check still enforces browser-origin safety (and non-browser API tests without `Origin` still succeed when presenting valid cookies + CSRF header).
 - **CORS (`backend/app/main.py`):**
-  - Already configured with `allow_origins=[settings.frontend_origin]`, `allow_credentials=True`, `allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]`, `allow_headers=["Content-Type", "X-CSRF-Token", "X-Request-ID"]`.
+  - Already configured with `allow_origins=[settings.frontend_origin]`, `allow_credentials=True`, `allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]`, `allow_headers=["Content-Type", "X-CSRF-Token", "X-Request-ID"]`, updated in M4.2 to add `"Retry-After"` to `expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "Retry-After"]` so cross-origin SPAs can read rate-limit retry delays.
   - Add a `Settings` validator forbidding `"*"` in `frontend_origin` / `cors_allowed_origins` because `allow_credentials=True` is active.
   - **CORS is never treated as a substitute for CSRF**: simple requests or non-preflighted requests bypass CORS preflight checks, so CSRF + Origin validation must enforce server-side rejection.
 
@@ -267,11 +265,9 @@ To satisfy both the Double-Submit Cookie contract (`tuneflow_csrf` cookie + `X-C
   - Minimum length: `12` characters; maximum length: `128` characters (prevents Argon2id CPU/memory DoS on oversized payloads).
   - **Never trim, lowercase, or Unicode-normalize submitted passwords** (`password` must pass verbatim to Argon2id `hash()` and `verify()`, preserving leading, trailing, and internal whitespace and exact case).
   - Reject all-whitespace passwords (`if not password.strip():`) without mutating `password`, and avoid arbitrary character-class composition rules. Never log passwords or `password_hash`.
-- **Accepted Email Validation Policy, Normalization & Uniqueness:**
-  - **Accepted Email Policy:**
-    - Application layer (`Pydantic EmailStr` + `normalize_email`): strips leading/trailing whitespace, lowercases, enforces length `3..255`, requires exactly one `@`, non-empty local part, non-empty domain containing at least one `.` without leading/trailing/consecutive dots, and zero internal whitespace/control characters.
-    - Database layer (`ck_users_email_normalized` in `0003_auth_constraints.py`): enforces canonical lowercase/trimmed text and structural syntax (`email = lower(btrim(email)) AND length(email) BETWEEN 3 AND 255 AND email ~ '^[^[:space:]@]+@[^[:space:]@.]+(\.[^[:space:]@.]+)+$'`), catching missing domains, trailing `@`, leading `@`, consecutive/trailing dots, whitespace, and multiple `@` characters even on direct SQL writes.
-  - Retain the existing `uq_users_email` (`UNIQUE (email)`) constraint from `0001_initial_catalog.py` paired with `ck_users_email_normalized` in `0003_auth_constraints.py`—avoiding a redundant second unique index while guaranteeing canonical lowercase uniqueness.
+- **Accepted Email Validation Policy (Implemented in M4.1):**
+  - Application (`NormalizedEmail` in `modules/auth/schemas.py` + `validate_canonical_email` in `core/security.py`) and Database (`ck_users_email_normalized` in `0003_auth_constraints.py` + `models/user.py`) enforce 100% parity (verified over a 44-case corpus): ASCII-only, trimmed (`btrim`), lowercase, `3..254` total chars, local-part `1..64` chars (dot-atom, no quotes or consecutive/leading/trailing dots), domain `1..253` chars (LDH labels `1..63`, TLD >= 2 letters or `xn--...`), and rejection of RFC 2606/6761 reserved TLDs (`arpa|invalid|local|localhost|onion|test`).
+  - Migration `0003_auth_constraints.py` freezes these rules locally with zero `app.*` imports, acquires `LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE`, aborts safely on malformed emails, case-insensitive collisions, or blank `display_name`, and retains `uq_users_email` + `ck_users_email_normalized` without redundant unique indexes.
   - Handle concurrent duplicate registration races safely by catching `sqlalchemy.exc.IntegrityError` (SQLSTATE `23505`) and returning `409 Conflict` (`email_already_exists`).
 
 ### 3.4 Session Creation, Validation, Rotation & Throttled `last_seen_at`
@@ -293,13 +289,17 @@ To satisfy both the Double-Submit Cookie contract (`tuneflow_csrf` cookie + `X-C
 
 ### 3.5 In-Memory Rate Limiting Architecture & Limitations
 
-- Reuse `SlidingWindowRateLimiter` and `resolve_client_ip` from `backend/app/core/rate_limit.py`.
-- **Scopes & Keying:**
+- Reuse `SlidingWindowRateLimiter` and `resolve_client_ip` from `backend/app/core/rate_limit.py`, adding `normalize_rate_limit_ip` (IPv4 `/32`, IPv6 `/64` except `::1`) and bounded `RATE_LIMIT_MAX_TOTAL_BUCKETS=20_000` partitioned across all 6 limiters (~`16.70 MiB` measured) which prunes stale entries first, **never evicts active buckets**, and fails closed (`503` + `Retry-After`) for unseen keys when capacity remains exhausted (preserving existing active rate-limit state).
+- **Scopes & Keying (IP rate limit executes strictly before session DB lookup & CSRF):**
   - `POST /auth/login`:
-    - Limiter A (IP window): key `f"login:ip:{client_ip}"`, default **10 requests / 60s**.
-    - Limiter B (IP + hashed email window): key `f"login:ip_acct:{client_ip}:{email_hmac_prefix}"`, default **5 requests / 900s (15 min)**. Using `hmac.new(csrf_secret, normalized_email, sha256).hexdigest()[:24]` prevents storing raw email PII in memory buckets while preventing remote account lockout DoS from unrelated IPs.
+    - Limiter A (IP window): key `f"login:ip:{ip_bucket}"`, default **10 requests / 60s** (runs before session DB lookup & `require_csrf`).
+    - Limiter B (IP + hashed email window): key `f"login:ip_acct:{ip_bucket}:{email_hmac_prefix}"`, default **5 requests / 900s (15 min)** (runs after email normalization, before `AuthService` DB user lookup & Argon2id). Using `hmac.new(rate_limit_key_secret, normalized_email, sha256).hexdigest()[:24]` with dedicated **`RATE_LIMIT_KEY_SECRET`** (never `CSRF_SECRET`) prevents storing raw email PII in memory buckets while decoupling cryptographic domains.
   - `POST /auth/register`:
-    - Limiter C (IP window): key `f"register:ip:{client_ip}"`, default **5 requests / 900s (15 min)**.
+    - Limiter C (IP window): key `f"register:ip:{ip_bucket}"`, default **5 requests / 900s (15 min)** (runs before session DB lookup & `require_csrf`).
+  - `POST /auth/logout`:
+    - Limiter D (IP window): key `f"logout:ip:{ip_bucket}"`, default **10 requests / 60s** (runs before session DB lookup & `require_csrf`).
+  - `GET /auth/csrf`:
+    - Limiter E (IP window): key `f"csrf:ip:{ip_bucket}"`, default **60 requests / 60s**.
 - **Proxy Trust:** Forwarded headers (`X-Forwarded-For`, `Forwarded`) are trusted **only** when `request.client.host` falls within `TRUSTED_PROXY_IPS` (already implemented and tested in `core/rate_limit.py`).
 - **Response:** `429 Too Many Requests` via `build_rate_limit_response(retry_after_seconds)` with `Retry-After` header and standard `ErrorResponse` JSON.
 - **Process-Local Limitation (ADR-005):** Counters live in `app.state` memory (`dict` + `asyncio.Lock`). Appropriate for TuneFlow's single-worker MVP (`uvicorn --workers 1`), **not** shared across multiple workers, containers, or restarts. Scaling beyond 1 worker/instance requires Redis or edge WAF rate limiting.
@@ -330,7 +330,7 @@ To satisfy both the Double-Submit Cookie contract (`tuneflow_csrf` cookie + `X-C
 | **T-06** | **Session replay** | Re-using an intercepted or previously logged-out session cookie | Only `SHA-256(token)` is stored; `POST /auth/logout` sets `revoked_at = now()`; every request checks `revoked_at IS NULL` and `expires_at > now()`. |
 | **T-07** | **Expired sessions** | Stale cookie used past 168h lifetime | Server enforces `sessions.expires_at > now_utc` on every lookup; expired sessions are rejected with `401` and never auto-extended past hard TTL; periodic cleanup removes expired rows. |
 | **T-08** | **Revoked sessions & deactivated accounts** | User logged out or admin set `users.is_active = false` while cookie still exists in browser | Validation joins/checks both `sessions.revoked_at IS NULL` and `users.is_active IS TRUE`; deactivated users are immediately rejected with `401` across all existing sessions. |
-| **T-09** | **CSRF (authenticated & pre-auth)** | Cross-site forged `POST`/`PATCH`/`DELETE` or sibling-subdomain cookie injection | Signed Double-Submit `tuneflow_csrf` cookie + `X-CSRF-Token` header (`hmac.compare_digest` + HMAC-SHA256 with `CSRF_SECRET` + context binding to `session.id` or `HttpOnly` host-only `tuneflow_preauth_nonce`) + `Origin`/`Referer` check. |
+| **T-09** | **CSRF & duplicate/shadowed cookies** | Cross-site forged `POST`/`PATCH`/`DELETE`, sibling-subdomain cookie injection, multi-tab overwrite, or duplicate shadowed cookies | Raw `Cookie` duplicate detection (`403`/`401`), idempotent `GET /auth/csrf`, signed Double-Submit `tuneflow_csrf` cookie + `X-CSRF-Token` header (`hmac.compare_digest` + HMAC-SHA256 with `CSRF_SECRET` + DB-validated `session.id` or `HttpOnly` host-only `tuneflow_preauth_nonce`) + `Origin`/`Referer` check. |
 | **T-10** | **XSS & token exposure** | Injected script reading auth credentials or calling APIs | React auto-escaping, zero `dangerouslySetInnerHTML`, `HttpOnly` cookies keep `tuneflow_session` and `tuneflow_preauth_nonce` unreadable to JS, no secrets in `localStorage`/`sessionStorage`; restrictive CSP planned in M7. |
 | **T-11** | **Cookie misconfiguration or cross-site blocking** | Cookie sent over HTTP in prod, exposed to JS, scoped too broadly via `Domain`, or blocked cross-site | `Settings` fails fast on startup if `APP_ENV=production` and `SESSION_COOKIE_SECURE=false` or `CSRF_SECRET` is weak/placeholder; `HttpOnly=True`, `SameSite=Lax`, `Path=/`, no `Domain` attribute enforced centrally; production SPA+API require same-site subdomains or reverse proxy (cross-site requires separate `SameSite=None; Secure` review). |
 | **T-12** | **CORS misconfiguration** | Wildcard `*` with credentials or arbitrary reflected `Origin` | `CORSMiddleware` configured with explicit `allow_origins` (validated non-wildcard) and `allow_credentials=True`; `allow_headers` restricted to `Content-Type`, `X-CSRF-Token`, `X-Request-ID`. |
@@ -338,4 +338,4 @@ To satisfy both the Double-Submit Cookie contract (`tuneflow_csrf` cookie + `X-C
 | **T-14** | **Privilege escalation** | Listener calling admin APIs or elevating self via profile update | `require_admin` validates `user.role == 'admin'` server-side; `PATCH /users/me` uses an explicit allowlisted Pydantic schema (`display_name` only—never `role`, `is_active`, or `id`). |
 | **T-15** | **Role injection during registration** | Client sending `{"role": "admin"}` in `POST /auth/register` | Registration schema ignores/forbids extra fields or hardcodes `role="listener"` in `AuthService.register()` regardless of payload; admin accounts can only be provisioned via operator CLI. |
 | **T-16** | **IDOR in future user-owned endpoints (M5)** | Supplying another user's `user_id` or `owner_id` in request body/params | `get_current_user` derives authoritative `user.id` strictly from the validated server-side session; future M5 endpoints (`playlists`, `liked_tracks`, `play_events`) must scope queries by `current_user.id` and never accept `user_id`/`owner_id` from client payloads. |
-| **T-17** | **Sensitive information in logs** | Logging passwords, `password_hash`, raw session tokens, `Set-Cookie`, or CSRF tokens | Auth services/routers log only non-secret event metadata (`user_id` UUID, normalized event outcome, `request_id`); `core/logging.py` `SensitiveDataFilter` & `redact_sensitive_text` extended to scrub cookie/CSRF/password patterns; `RequestValidationError` handler never echoes `input` values. |
+| **T-17** | **Sensitive information in logs** | Logging passwords, `password_hash`, raw session tokens, `Cookie`/`Set-Cookie`, or CSRF tokens in app or non-propagating Uvicorn handlers | Auth services/routers log only non-secret event metadata (`user_id` UUID, normalized event outcome, `request_id`); `core/logging.py` `SensitiveDataFilter` scrubs `=` and `:` patterns across `root`, `uvicorn`, `uvicorn.error`, `uvicorn.access`, and all handlers; `RequestValidationError` handler never echoes `input` values. |

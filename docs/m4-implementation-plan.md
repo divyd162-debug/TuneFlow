@@ -1,9 +1,11 @@
 # TuneFlow — Milestone M4 Implementation Plan: Authentication, Sessions & Security Controls
 
 **Milestone:** M4 — Authentication, Sessions & Security Controls
-**Baseline:** Branch `main` @ `7be8c1a8b5407abe1373eb959db4833ecd88a31a` (M3 Complete & Published)
-**Status:** Planning (No Application Code Implemented Yet)
+**Baseline:** Branch `main` @ `15a12e25b500b371a059f2ebbaee4727271231f6`
+**Status:** Complete (Executed as `M4.1` & `M4.2.1`–`M4.2.4`; Release Notes: [releases/m4.md](releases/m4.md))
 **Architecture Spec:** [m4-architecture.md](m4-architecture.md)
+**M4.2 Execution Plan:** [m4.2-implementation-plan.md](m4.2-implementation-plan.md)
+**M4.1 Benchmark Report:** [m4.1-benchmark-report.md](m4.1-benchmark-report.md)
 **References:**
 - [Implementation Roadmap](implementation-roadmap.md)
 - [Architecture Decisions (ADRs)](architecture-decisions.md)
@@ -80,9 +82,8 @@ Create `backend/alembic/versions/0003_auth_constraints.py` (`revision = "0003"`,
 - **Design Choice — Retain `uq_users_email` + Canonical `CHECK` (Avoid Redundant Unique Index):**
   - `0001_initial_catalog.py` already defines `uq_users_email` (`UNIQUE (email)`), backed by a PostgreSQL unique B-tree index.
   - Adding `ck_users_email_normalized` guarantees that every persisted `email` is strictly canonical (`email = lower(btrim(email))`, non-empty, contains `@` after index 1, no whitespace). Because non-canonical emails can never enter the table, the existing `uq_users_email` unique constraint enforces case-insensitive uniqueness without creating a second redundant unique B-tree index (`ix_users_email_lower`), avoiding extra write overhead and storage while keeping `User.email` (`unique=True`) in `backend/app/models/user.py` aligned with Alembic.
-- **Accepted Email Validation Policy:**
-  - Application (`Pydantic EmailStr` + `normalize_email`): strips leading/trailing whitespace, lowercases, enforces `3..255` chars, exactly one `@`, non-empty local part, non-empty domain with at least one `.` (no leading/trailing/consecutive dots), and zero internal whitespace/control characters.
-  - Database (`ck_users_email_normalized`): `email = lower(btrim(email)) AND length(email) BETWEEN 3 AND 255 AND email ~ '^[^[:space:]@]+@[^[:space:]@.]+(\.[^[:space:]@.]+)+$'` — rejects missing domains (`alice`), trailing `@` (`alice@`), leading `@` (`@example.com`), malformed dot labels (`alice@.com`, `alice@example..com`), multiple `@` (`a@b@c.com`), and whitespace.
+- **Accepted Email Validation Policy (Implemented & Verified in M4.1 across 44-Case Corpus):**
+  - Application (`NormalizedEmail` in `modules/auth/schemas.py` + `validate_canonical_email` in `core/security.py`), frozen migration `0003` preflight, and Database (`ck_users_email_normalized` in `0003_auth_constraints.py` + `models/user.py`) enforce exact parity: ASCII-only, trimmed (`btrim`), lowercase, `3..254` total chars, local part `1..64` (dot-atom, no quotes or consecutive/leading/trailing dots), domain `1..253` (LDH labels `1..63`, TLD >= 2 letters or `xn--...`), and rejection of RFC 2606/6761 reserved TLDs (`arpa|invalid|local|localhost|onion|test`).
 - **`upgrade()` Execution Order (Lock -> Preflight -> Normalize -> Constrain, inside one PostgreSQL DDL transaction):**
   1. **Prevent concurrent writes between preflight and constraint creation:**
      ```sql
@@ -154,6 +155,7 @@ Add M4 settings to `Settings` (preserving all existing M0–M3 settings and `.en
 | `PREAUTH_NONCE_COOKIE_NAME` | `"tuneflow_preauth_nonce"` | Non-empty string |
 | `CSRF_SECRET` | `""` | In `production`: `>= 32` UTF-8 bytes and **not** `"replace_with_random_32_byte_hex_secret"`. In `development`/`test`: ephemeral random secret generated if unset. |
 | `CSRF_TOKEN_TTL_SECONDS` | `3600` (1 hour) | `> 0` |
+| `RATE_LIMIT_KEY_SECRET` | `""` | Dedicated HMAC secret for email rate-limit keys (**never reuse `CSRF_SECRET`**). In `production`: `>= 32` UTF-8 bytes, non-placeholder, and `!= CSRF_SECRET`. Ephemeral in dev/test if unset. |
 | `PASSWORD_HASHER` | `"argon2"` | `Literal["argon2"]` |
 | `ARGON2_MAX_CONCURRENCY` | `4` | `> 0` (per-process Argon2id permit limit; total cluster RAM = `workers * replicas * ARGON2_MAX_CONCURRENCY * 64 MiB`) |
 | `ARGON2_ACQUIRE_TIMEOUT_SECONDS` | `2.0` | `> 0` (fail fast with `503` + `Retry-After` if acquire times out) |
@@ -161,6 +163,9 @@ Add M4 settings to `Settings` (preserving all existing M0–M3 settings and `.en
 | `AUTH_LOGIN_IP_RATE_LIMIT` | `10` | `> 0` (per 60s window) |
 | `AUTH_LOGIN_ACCOUNT_RATE_LIMIT` | `5` | `> 0` (per 900s window per IP + email-hash) |
 | `AUTH_REGISTER_IP_RATE_LIMIT` | `5` | `> 0` (per 900s window) |
+| `AUTH_LOGOUT_IP_RATE_LIMIT` | `30` | `> 0` (per 60s window) |
+| `AUTH_CSRF_IP_RATE_LIMIT` | `60` | `> 0` (per 60s window) |
+| `RATE_LIMIT_MAX_BUCKETS` | `50000` | `>= 100` (prune-first, never evict active buckets, fail closed `503` if exhausted) |
 
 Also add a validator ensuring `frontend_origin` normalizes to a valid `scheme://netloc` and is never `"*"` (because `CORSMiddleware` uses `allow_credentials=True`).
 
@@ -173,15 +178,15 @@ All endpoints adhere to TuneFlow's standard error envelope:
 **Sensitive Fields Policy:** `password_hash`, `token_hash`, raw session tokens, and `preauth_nonce` are **never** serialized in any API response.
 
 ### 4.1 `GET /api/v1/auth/csrf`
-- **Purpose:** Initialize or refresh the context-bound CSRF token required by the frontend for unsafe methods (`POST`, `PUT`, `PATCH`, `DELETE`).
-- **Auth:** Optional (`get_optional_user`).
+- **Purpose:** Idempotently initialize or return the context-bound CSRF token required by the frontend for unsafe methods (`POST`, `PUT`, `PATCH`, `DELETE`), without invalidating valid tokens held in other browser tabs.
+- **Auth:** IP rate limit (`60/60s`) -> duplicate-cookie check (`403`) -> `get_optional_auth_context`.
 - **Request:** No body.
 - **Response (`200 OK`):** `CsrfTokenResponse`: `{ "csrf_token": "<signed_token>" }`.
-- **Cookie Side Effects:**
-  - If unauthenticated: sets `tuneflow_preauth_nonce` (`HttpOnly=True`, `SameSite=Lax`, `Path=/`, `Secure` in prod, no `Domain`, `Max-Age=3600`) and `tuneflow_csrf` (signed with `preauth:<nonce>`, same attributes).
-  - If authenticated: sets `tuneflow_csrf` (signed with `session:<session.id>`, same attributes); leaves `tuneflow_session` untouched.
+- **Cookie Side Effects (Idempotent when valid > 60s remaining):**
+  - If unauthenticated and both `tuneflow_preauth_nonce` and `tuneflow_csrf` are valid (`> 60s` TTL): reuses both and returns existing token. Otherwise sets/rotates host-only `tuneflow_preauth_nonce` and `"p"` `tuneflow_csrf` (`HttpOnly=True`, `SameSite=Lax`, `Path=/`, `Secure` in prod, no `Domain`, `Max-Age=3600`).
+  - If authenticated and incoming `tuneflow_csrf` is valid (`> 60s` TTL) and bound to `session:<session.id>`: reuses existing token without overwriting cookie. Otherwise mints fresh `"s"` `tuneflow_csrf`; leaves `tuneflow_session` untouched.
 - **Security:** `Cache-Control: no-store` header on response so proxies/browsers never cache CSRF tokens.
-- **Tests:** Anonymous issuance sets both cookies + returns token; authenticated issuance binds token to `session.id`; response includes `Cache-Control: no-store`.
+- **Tests:** Anonymous issuance & multi-tab idempotent reuse; authenticated issuance & multi-tab idempotent reuse; near-expiry rotation; duplicate-cookie rejection (`403`); `Cache-Control: no-store`.
 
 ### 4.2 `POST /api/v1/auth/register`
 - **Purpose:** Create a new `listener` account, start an authenticated session, and rotate CSRF context.
@@ -269,9 +274,11 @@ All endpoints adhere to TuneFlow's standard error envelope:
 
 ---
 
-## 6. Phased Implementation Plan (M4.1–M4.4)
+## 6. Phased Implementation Plan (`M4.1`–`M4.4` -> `M4.1` + `M4.2.1`–`M4.2.4` Completed)
 
-### Phase M4.1 — Backend Authentication Foundation
+> **Execution Note:** Original `M4.1` was committed in `5c8a3d1`; original `M4.2` was executed as `M4.2.1` (`da1e9d0`) and `M4.2.2` (`f2f1fb7`, + logging fix `162e6bc`); original `M4.3` was executed as `M4.2.3` (`c7d3bc6`); original `M4.4` was executed as `M4.2.4` (`15a12e2`). See [releases/m4.md](releases/m4.md).
+
+### Phase M4.1 — Backend Authentication Foundation *(Complete: `5c8a3d1`)*
 - **Objective:** Implement password hashing, email normalization, user/session repositories, session lifecycle, `/auth/register`, `/auth/login`, `/auth/logout`, `/auth/me`, `/users/me`, and `0003_auth_constraints.py`.
 - **Proposed Files:** `backend/pyproject.toml`, `backend/alembic/versions/0003_auth_constraints.py`, `backend/app/models/user.py`, `backend/app/core/config.py`, `backend/app/core/security.py` (password + token helpers), `backend/app/modules/auth/{schemas,repository,service,dependencies,router}.py`, `backend/app/modules/users/{schemas,service,router}.py`, `backend/app/api/v1/router.py`, `backend/scripts/create_admin.py`.
 - **Dependencies:** M1 (`users`/`sessions`), M3 (`0002` migration baseline).
@@ -287,7 +294,7 @@ All endpoints adhere to TuneFlow's standard error envelope:
 - **Tests:** Migration `0003` upgrade/downgrade + case-insensitive collision abort + blank legacy value abort tests; unit tests for Argon2id, verbatim password whitespace preservation, bounded Argon2 concurrency (`503`), and email normalization; API tests for register, concurrent register, login, generic `401`, dummy-hash timing path, session rotation, multi-device preservation, expiration, revocation, `is_active=false`, throttled `last_seen_at`, logout, `/users/me`.
 - **Exit Criteria:** All auth & profile endpoints work against real PostgreSQL 16; `ruff`, `mypy`, `pytest` pass; `alembic check` clean.
 
-### Phase M4.2 — Security Middleware & Authorization
+### Phase M4.2 — Security Middleware & Authorization *(Complete: `da1e9d0`, `f2f1fb7`, `162e6bc`; see [m4.2-implementation-plan.md](m4.2-implementation-plan.md))*
 - **Objective:** Implement signed context-bound Double-Submit CSRF (`GET /auth/csrf`), shared strict `Origin`/`Referer` validation, CORS hardening, sliding-window rate limiting on `/auth/login` and `/auth/register`, RBAC (`get_current_user`, `require_admin`), cookie security enforcement, and log redaction.
 - **Proposed Files:** `backend/app/core/security.py` (CSRF + Origin/Referer + cookie helpers), `backend/app/core/logging.py`, `backend/app/core/config.py`, `backend/app/modules/playback/router.py` (reuse shared Origin validator), `backend/app/modules/auth/{dependencies,router}.py`, `backend/app/modules/users/router.py`, `backend/app/main.py` (CORS wildcard guard if needed).
 - **Dependencies:** M4.1.
@@ -302,7 +309,7 @@ All endpoints adhere to TuneFlow's standard error envelope:
 - **Tests:** Negative CSRF tests (missing header, missing cookie, mismatched token, expired token, missing `tuneflow_preauth_nonce`, anonymous-to-authenticated CSRF transition, pre-auth/prior-session CSRF invalidated after login rotation, session-bound CSRF invalidated after logout, User A token used on User B session), untrusted `Origin`/`Referer`/`Origin: null` (`403`), rate limit `429` before Argon2id + `Retry-After` + controllable-clock recovery, `X-Forwarded-For` spoofing ignored, `require_admin` unit + dynamic test-router API tests (`401`/`403`/`200`), M2 playback regression tests.
 - **Exit Criteria:** Full backend security test suite green; M2 playback tests green; `ruff`, `mypy`, `pytest` pass.
 
-### Phase M4.3 — Frontend Authentication
+### Phase M4.3 — Frontend Authentication *(Complete as M4.2.3: `c7d3bc6`; `/library` remains public until M5 while `/account` enforces `ProtectedRoute`)*
 - **Objective:** Build `/login`, `/register`, `/account`, `ProtectedRoute`, auth bootstrap (`GET /auth/me`), CSRF client integration, logout, and session-expiry handling while keeping anonymous catalog/search/playback intact.
 - **Proposed Files:** `frontend/src/shared/api/client.ts`, `frontend/src/shared/api/auth.ts`, `frontend/src/shared/api/playback.ts` (`skipCsrf: true`), `frontend/src/features/auth/{LoginPage,RegisterPage,ProtectedRoute,AccountPage}.tsx`, `frontend/src/app/{AppShell,routes}.tsx`.
 - **Dependencies:** M4.1, M4.2.
@@ -315,7 +322,7 @@ All endpoints adhere to TuneFlow's standard error envelope:
 - **Tests:** Vitest + RTL tests for form validation, loading/error states, auth bootstrap, `ProtectedRoute` redirect + safe `next` sanitization, CSRF header injection & `playback-url` exemption, logout cache clearing, 401 session-expiry handling, assertion that `localStorage`/`sessionStorage` contain zero tokens/credentials.
 - **Exit Criteria:** `tsc --noEmit`, `eslint`, `vitest run`, `vite build` all pass cleanly.
 
-### Phase M4.4 — Security Testing & Integration
+### Phase M4.4 — Security Testing & Integration *(Complete as M4.2.4: `15a12e2` on `app.tuneflow.test:5173` <-> `api.tuneflow.test:8000`)*
 - **Objective:** Verify end-to-end authentication, session persistence across reloads, RBAC, anonymous playback regression, and CI green status on PostgreSQL 16.
 - **Proposed Files:** `frontend/e2e/auth.spec.ts`, updates to `.github/workflows/ci.yml` (only if env vars such as `CSRF_SECRET` need explicit test values in `e2e` job), `docs/releases/m4.md` (at implementation completion).
 - **Dependencies:** M4.1, M4.2, M4.3.
@@ -455,7 +462,7 @@ Report exact commands and outputs, and stop after M4.4.
 7. Listener user cannot access admin-protected resource (verified via real backend RBAC / API check).
 8. Invalid credentials on `/login` display generic `"Invalid email or password"` error.
 9. Existing audio playback (`player.spec.ts` & `search.spec.ts`) continues working before, during, and after auth flows with single `<audio>` element preserved.
-10. **Separate-subdomain same-site cookie & CSRF topology test (`app.localhost:5173` -> `api.localhost:8000`):** verify `document.cookie` on the SPA origin contains zero `tuneflow_*` cookies (API cookies remain host-only on `api.localhost`), SPA obtains CSRF via `GET /auth/csrf` JSON, and anonymous -> register -> `PATCH /users/me` -> reload -> logout -> login all succeed end-to-end with `SameSite=Lax`.
+10. **Separate-subdomain same-site cookie & CSRF topology test (`app.tuneflow.test:5173` -> `api.tuneflow.test:8000`):** verify `document.cookie` on the SPA origin contains zero `tuneflow_*` cookies (API cookies remain host-only on `api.tuneflow.test`), SPA obtains CSRF via `GET /auth/csrf` JSON, and anonymous -> register -> `PATCH /users/me` -> reload -> logout -> login all succeed end-to-end with `SameSite=Lax`. *(Note: Chromium treats `*.localhost` subdomains as cross-site under RFC 6265bis, so `.tuneflow.test` is used for same-site subdomain verification.)*
 
 ---
 
@@ -471,9 +478,9 @@ Report exact commands and outputs, and stop after M4.4.
 8. `POST /auth/login` mints a new session and revokes the current browser's prior session without revoking unrelated device sessions, and invalidates prior pre-auth and prior-session CSRF tokens (`403`).
 9. `POST /auth/logout` revokes the server-side session, clears cookies with matching attributes, and invalidates the prior session-bound CSRF token (`403` on replay).
 10. Invalid login credentials return a generic `401` error without distinguishing unknown email vs wrong password vs inactive user.
-11. All unsafe M4 routes (`POST`, `PUT`, `PATCH`, `DELETE`) enforce signed context-bound Double-Submit CSRF (`tuneflow_csrf` + `X-CSRF-Token`), including verified anonymous-to-authenticated CSRF transition; `POST /tracks/{id}/playback-url` remains the sole route-specific CSRF-token exemption while preserving `Origin`/`Referer` validation.
-12. Requests with `Origin: null` or untrusted `Origin`/`Referer` are rejected with `403`.
-13. `POST /auth/login` and `POST /auth/register` enforce sliding-window rate limits (`429` + `Retry-After`) respecting `TRUSTED_PROXY_IPS` prior to Argon2id verification.
+11. All unsafe M4 routes (`POST`, `PUT`, `PATCH`, `DELETE`) reject duplicate `tuneflow_csrf`/`tuneflow_preauth_nonce`/`tuneflow_session` cookies (`403`) before `request.cookies` and enforce signed context-bound Double-Submit CSRF (`tuneflow_csrf` + `X-CSRF-Token`, using DB-backed `session.id` lookup when authenticated for revocation safety or 0-DB pre-auth nonce binding when anonymous), while `GET /auth/csrf` stays idempotent for active contexts across tabs and `POST /tracks/{id}/playback-url` remains the sole route-specific CSRF-token exemption preserving `Origin`/`Referer` validation.
+12. Requests with `Origin: null` or untrusted `Origin`/`Referer` are rejected with `403`, and `CORSMiddleware` exposes `Retry-After` in `Access-Control-Expose-Headers`.
+13. IP rate limits (`login_ip`, `register_ip`, `logout_ip`, `csrf_ip`) execute **before session DB lookup and CSRF** (0 DB/Argon2 on `429`), while `login_acct` executes after email normalization and **before `AuthService` DB user lookup and Argon2id** using dedicated **`RATE_LIMIT_KEY_SECRET`**; `max_buckets` never evicts active buckets and fails closed (`503`) for unseen keys until capacity recovers.
 14. `get_current_user` (`401`) and `require_admin` (`403`) enforce RBAC server-side.
 15. Registration payload cannot assign `role="admin"`.
 16. `/auth/me` and `/users/me` never expose `password_hash` or `token_hash`.
@@ -491,7 +498,7 @@ Report exact commands and outputs, and stop after M4.4.
 
 | # | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|---|
-| **1** | **Cookie behavior across frontend/API origins** (`localhost:5173` vs `8000`, or `tuneflow.app` vs `api.tuneflow.app`) | High | High | Deploy production SPA and API on same-site subdomains or behind a same-origin reverse proxy with `SameSite=Lax`; deliver `csrf_token` in `GET /auth/csrf` JSON body so frontend never relies on `document.cookie` across subdomains; ensure `credentials: "include"` on all API calls; treat cross-site deployments as out-of-scope unless separately reviewed with `SameSite=None; Secure`. |
+| **1** | **Cookie behavior across frontend/API origins** (`localhost:5173` vs `8000`, `app.localhost:5173` vs `api.localhost:8000`, or `app.tuneflow.app` vs `api.tuneflow.app`) | High | High | Deploy production SPA and API on same-site subdomains (`https://app.tuneflow.app` + `https://api.tuneflow.app`) or behind a same-origin reverse proxy with `SameSite=Lax`; deliver `csrf_token` in `GET /auth/csrf` JSON body so frontend never relies on `document.cookie` across subdomains; ensure `credentials: "include"` on all API calls; treat cross-site deployments as out-of-scope unless separately reviewed with `SameSite=None; Secure`. |
 | **2** | **CSRF token initialization & rotation races** | Medium | High | Fetch CSRF token lazily in `apiClient` before unsafe calls; rotate/invalidate `tuneflow_csrf` server-side on both login/register AND logout and clear in-memory token client-side; auto-retry once on `403 csrf_invalid` after refreshing `/auth/csrf`. |
 | **3** | **Session revocation correctness** | Medium | High | Enforce `revoked_at IS NULL` and `expires_at > now` and `user.is_active` in one authoritative `AuthRepository.get_active_session_with_user` query; clear cookies on logout even if session already expired. |
 | **4** | **Concurrent login & session rotation** | Low | Medium | Execute old-session revocation + new-session insert in one DB transaction; target only the current cookie's `token_hash` (not all user sessions), preventing cross-device logouts. |
