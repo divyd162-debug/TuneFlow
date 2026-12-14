@@ -1,5 +1,9 @@
 import { Route, Routes } from "react-router-dom";
 import { AppShell } from "@/app/AppShell";
+import { AccountPage } from "@/features/auth/AccountPage";
+import { LoginPage } from "@/features/auth/LoginPage";
+import { ProtectedRoute } from "@/features/auth/ProtectedRoute";
+import { RegisterPage } from "@/features/auth/RegisterPage";
 import { AlbumPage } from "@/features/catalog/AlbumPage";
 import { ArtistPage } from "@/features/catalog/ArtistPage";
 import { HomePage } from "@/features/home/HomePage";
@@ -23,6 +27,11 @@ export function AppRoutes() {
         <Route path="/artist/:artistId" element={<ArtistPage />} />
         <Route path="/search" element={<SearchPage />} />
         <Route path="/library" element={<PlaceholderRoute title="Your Library" />} />
+        <Route path="/login" element={<LoginPage />} />
+        <Route path="/register" element={<RegisterPage />} />
+        <Route element={<ProtectedRoute />}>
+          <Route path="/account" element={<AccountPage />} />
+        </Route>
         <Route path="*" element={<PlaceholderRoute title="Page Not Found" />} />
       </Route>
     </Routes>

@@ -12,5 +12,8 @@ export async function requestPlaybackUrl(
   trackId: string,
   signal?: AbortSignal
 ): Promise<PlaybackUrlResponse> {
-  return apiPost<PlaybackUrlResponse>(`/tracks/${trackId}/playback-url`, {}, signal);
+  return apiPost<PlaybackUrlResponse>(`/tracks/${trackId}/playback-url`, {}, {
+    signal,
+    skipCsrf: true,
+  });
 }
