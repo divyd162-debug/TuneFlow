@@ -98,7 +98,20 @@ class SensitiveDataFilter(logging.Filter):
         elif isinstance(record.args, dict):
             record.args = {k: _sanitize_arg_value(v, key=str(k)) for k, v in record.args.items()}
 
-        if record.args:
+        if record.args and isinstance(record.msg, str):
+            redacted_template = redact_sensitive_text(record.msg)
+            try:
+                _ = redacted_template % record.args
+            except Exception:
+                try:
+                    formatted = record.getMessage()
+                except Exception:
+                    formatted = str(record.msg)
+                record.msg = redact_sensitive_text(formatted)
+                record.args = ()
+            else:
+                record.msg = redacted_template
+        elif record.args:
             try:
                 formatted = record.getMessage()
             except Exception:

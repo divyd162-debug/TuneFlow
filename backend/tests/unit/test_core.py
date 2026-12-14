@@ -173,3 +173,39 @@ def test_sensitive_filter_preserves_exception_diagnostics_without_leaking_secret
         target.removeHandler(handler)
         target.propagate = prev_propagate
         target.disabled = prev_disabled
+
+
+def test_sensitive_filter_preserves_uvicorn_access_formatter_args_tuple() -> None:
+    from uvicorn.logging import AccessFormatter
+
+    target = logging.getLogger("uvicorn.access")
+    prev_propagate = target.propagate
+    prev_disabled = target.disabled
+    prev_level = target.level
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(AccessFormatter("%(client_addr)s - %(request_line)s %(status_code)s"))
+    target.addHandler(handler)
+    target.setLevel(logging.INFO)
+    target.disabled = False
+    target.propagate = False
+
+    try:
+        install_sensitive_data_filters()
+        target.info(
+            '%s - "%s %s HTTP/%s" %d',
+            "::1:50001",
+            "GET",
+            "/api/v1/media/stream?key=demo/track.mp3&sig=supersecretsig",
+            "1.1",
+            200,
+        )
+        emitted = stream.getvalue()
+        assert "supersecretsig" not in emitted
+        assert "sig=[REDACTED]" in emitted
+        assert "200" in emitted
+    finally:
+        target.removeHandler(handler)
+        target.propagate = prev_propagate
+        target.disabled = prev_disabled
+        target.setLevel(prev_level)
