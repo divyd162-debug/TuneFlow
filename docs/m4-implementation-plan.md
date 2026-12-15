@@ -163,9 +163,9 @@ Add M4 settings to `Settings` (preserving all existing M0–M3 settings and `.en
 | `AUTH_LOGIN_IP_RATE_LIMIT` | `10` | `> 0` (per 60s window) |
 | `AUTH_LOGIN_ACCOUNT_RATE_LIMIT` | `5` | `> 0` (per 900s window per IP + email-hash) |
 | `AUTH_REGISTER_IP_RATE_LIMIT` | `5` | `> 0` (per 900s window) |
-| `AUTH_LOGOUT_IP_RATE_LIMIT` | `30` | `> 0` (per 60s window) |
+| `AUTH_LOGOUT_IP_RATE_LIMIT` | `10` | `> 0` (per 60s window) |
 | `AUTH_CSRF_IP_RATE_LIMIT` | `60` | `> 0` (per 60s window) |
-| `RATE_LIMIT_MAX_BUCKETS` | `50000` | `>= 100` (prune-first, never evict active buckets, fail closed `503` if exhausted) |
+| `RATE_LIMIT_MAX_TOTAL_BUCKETS` | `20000` | `>= 60` (partitioned aggregate bucket ceiling across all 6 limiters; prune-first, never evict active buckets, fail closed `503` if exhausted) |
 
 Also add a validator ensuring `frontend_origin` normalizes to a valid `scheme://netloc` and is never `"*"` (because `CORSMiddleware` uses `allow_credentials=True`).
 
