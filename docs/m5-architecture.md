@@ -1,0 +1,432 @@
+# TuneFlow — Milestone M5 Architecture: Library, Playlists & Listening History
+
+**Milestone:** M5 — Library, Playlists & Listening History  
+**Baseline:** `main` @ `39dd72cfe5c07ec60dacc1aa1aad89034559c8fc`  
+**Status:** Planned (Awaiting Review & Approval; No Application Code Written)  
+**References:**
+- [Implementation Roadmap](implementation-roadmap.md)
+- [M5 Implementation Plan](m5-implementation-plan.md)
+- [Architecture Decisions (ADRs)](architecture-decisions.md)
+- [Architecture Review](architecture-review.md)
+- [M4 Architecture](m4-architecture.md)
+- [Risk Register](risk-register.md)
+- [Technical Blueprint](TuneFlow_Technical_Blueprint.md)
+
+---
+
+## 1. Architectural Goals & Scope Boundaries
+
+### 1.1 Objectives
+1. **Personal Library (`liked_tracks`):** Enable authenticated listeners to idempotently like and unlike published tracks and browse their paginated liked-tracks collection, backed by PostgreSQL composite primary keys and session-derived `user_id`.
+2. **Playlists & Visibility (`playlists`, `playlist_tracks`):** Enable authenticated listeners to create, view, update, delete, populate, and reorder playlists with strict ownership enforcement (`private` playlists non-disclosing to non-owners via `404`; `public` playlists readable by UUID URL for any visitor including anonymous users, with owner-only mutations).
+3. **Transaction-Safe Positive-Offset Reordering:** Reorder playlist tracks atomically inside a single PostgreSQL transaction using `SELECT ... FOR UPDATE` on the parent `playlists` row, 1:1 exact-set validation, and a two-phase positive-offset shift that preserves `CHECK (position >= 0)` and `UNIQUE (playlist_id, position)` at every row write.
+4. **Best-Effort Listening History (`play_events`):** Extend the existing `playback` module to record meaningful play events from authenticated listeners with an explicit untrusted-telemetry boundary, duration sanity bounds, per-playback `idempotency_key` deduplication, and paginated collapsed `GET /me/recently-played` queries—without altering anonymous `POST /tracks/{track_id}/playback-url` behavior.
+5. **Frontend Library & Player Telemetry:** Replace the `/library` placeholder with protected `/library`, `/liked`, and `/recently-played` views plus public/owner-editable `/playlist/:playlistId`, integrated into `AppShell` and TanStack Query while preserving uninterrupted `<PlayerBar />` audio across SPA navigation.
+
+### 1.2 Explicit Non-Goals (Out of Scope for M5)
+- **No M6 upload/admin work:** No `uploads` table, no `0005_uploads.py`, no `R2Storage`, no `/admin` dashboard, no playlist custom artwork uploads.
+- **No social/collaborative playlist features:** No collaborative playlists, no playlist followers, no public playlist discovery/browse feeds, no custom sharing slugs, no user activity feeds.
+- **No saved albums or artist following** (deferred post-MVP per Roadmap §1).
+- **No authoritative playback/royalty tracking:** `play_events` is strictly best-effort listening history and future Phase 2 recommendation input.
+- **No multi-worker Redis/distributed state:** Preserve TuneFlow's `--workers 1` / `1` instance MVP architecture (ADR-005).
+
+---
+
+## 2. System & Security Context
+
+```mermaid
+flowchart TB
+  subgraph Browser["Browser (React 19 + TypeScript SPA)"]
+    Pages["Routes\n• /library, /liked, /recently-played (ProtectedRoute)\n• /playlist/:playlistId (Public UUID or Owner)"]
+    RQ["TanStack Query\n(libraryQueryKeys + authQueryKeys)"]
+    Player["PlayerBar + useAudioController\n• Single persistent <audio>\n• Active-segment stopwatch (performance.now())\n• Per-session idempotency_key (crypto.randomUUID())"]
+    Client["shared/api/client.ts\n• credentials: include + in-memory X-CSRF-Token\n• skipCsrf: true ONLY on /tracks/{id}/playback-url"]
+  end
+
+  subgraph Backend["FastAPI Modular Monolith (--workers 1)"]
+    Sec["core/security.py + auth/dependencies.py\n• require_origin_and_referer\n• require_csrf (session-bound)\n• get_optional_auth_context / get_current_user"]
+    RL["core/rate_limit.py\n(Bounded buckets: playback_ip + playback_events_user + auth limiters)"]
+    LibMod["modules/library/\n(/me/liked-tracks, /me/liked-tracks/ids)"]
+    PlMod["modules/playlists/\n(/playlists, /me/playlists, /playlists/{id}/tracks*)"]
+    PlayMod["modules/playback/\n(/tracks/{id}/playback-url, /playback/events, /me/recently-played)"]
+    CatRepo["modules/catalog/repository.py\n(Published track filtering & eager loading)"]
+  end
+
+  PG[("PostgreSQL 16\nplaylists, playlist_tracks, liked_tracks, play_events\n(+ users, sessions, tracks)")]
+
+  Pages --> RQ
+  RQ --> Client
+  Player -->|"Authenticated threshold reached"| Client
+  Client -->|"HTTPS/HTTP JSON + Cookies + X-CSRF-Token"| Sec
+  Sec --> RL
+  Sec --> LibMod
+  Sec --> PlMod
+  Sec --> PlayMod
+  LibMod --> CatRepo
+  PlMod --> CatRepo
+  PlayMod --> CatRepo
+  LibMod --> PG
+  PlMod --> PG
+  PlayMod --> PG
+```
+
+---
+
+## 3. Database Design & Migration Strategy (`0004_library_playlists_history.py`)
+
+### 3.1 Migration Chain Reconciliation
+Earlier planning docs (`docs/implementation-roadmap.md` §2) assigned revision `0004` to both M5 (`0004_library_playlists_history.py`) and M6 (`0004_uploads.py`). That conflict is resolved as:
+- `0001_initial_catalog.py` (`revision = "0001"`, `down_revision = None`)
+- `0002_search_vectors.py` (`revision = "0002"`, `down_revision = "0001"`)
+- `0003_auth_constraints.py` (`revision = "0003"`, `down_revision = "0002"`)
+- **M5:** `0004_library_playlists_history.py` (`revision = "0004"`, `down_revision = "0003"`)
+- **M6:** `0005_uploads.py` (`revision = "0005"`, `down_revision = "0004"`)
+
+The migration sequence remains strictly linear (`0001 -> 0002 -> 0003 -> 0004 -> 0005`). Migration `0004` must use only `alembic.op` and `sqlalchemy` primitives—**zero `app.*` imports**—and must be cleanly reversible via `downgrade()`. All four ORM models must be registered in `backend/app/models/__init__.py` so `backend/alembic/env.py` (`target_metadata = Base.metadata`) yields a clean `alembic check`.
+
+### 3.2 Entity-Relationship Diagram
+
+```mermaid
+erDiagram
+  users ||--o{ playlists : "owns (CASCADE)"
+  users ||--o{ liked_tracks : "likes (CASCADE)"
+  users ||--o{ play_events : "generates (CASCADE)"
+  users ||--o{ playlist_tracks : "added_by (SET NULL)"
+  playlists ||--o{ playlist_tracks : "contains (CASCADE)"
+  tracks ||--o{ playlist_tracks : "referenced in (CASCADE)"
+  tracks ||--o{ liked_tracks : "liked by (CASCADE)"
+  tracks ||--o{ play_events : "played in (CASCADE)"
+
+  playlists {
+    uuid id PK
+    uuid owner_id FK
+    varchar_150 name
+    text description
+    varchar_20 visibility
+    timestamptz created_at
+    timestamptz updated_at
+  }
+
+  playlist_tracks {
+    uuid playlist_id PK,FK
+    uuid track_id PK,FK
+    integer position
+    timestamptz added_at
+    uuid added_by FK
+  }
+
+  liked_tracks {
+    uuid user_id PK,FK
+    uuid track_id PK,FK
+    timestamptz created_at
+  }
+
+  play_events {
+    uuid id PK
+    uuid user_id FK
+    uuid track_id FK
+    varchar_64 idempotency_key
+    timestamptz started_at
+    timestamptz ended_at
+    integer played_ms
+    varchar_50 source
+    timestamptz created_at
+  }
+```
+
+### 3.3 Table Specifications
+
+All constraint and index names conform to `NAMING_CONVENTION` in `backend/app/core/database.py`.
+
+#### `playlists` (`backend/app/models/playlist.py`)
+| Column | Type | Nullable | Default | Constraints / Notes |
+|---|---|---|---|---|
+| `id` | `UUID(as_uuid=True)` | `False` | `uuid.uuid4` | `PRIMARY KEY` (`pk_playlists`) |
+| `owner_id` | `UUID(as_uuid=True)` | `False` | — | `FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE` (`fk_playlists_owner_id_users`) |
+| `name` | `String(150)` | `False` | — | `CHECK (length(btrim(name)) > 0 AND name !~ '^[[:space:]]*$')` (`ck_playlists_name_nonempty`) |
+| `description` | `Text` | `True` | `None` | Bounded to `<= 1000` chars at Pydantic/service layer |
+| `visibility` | `String(20)` | `False` | `'private'` | `CHECK (visibility IN ('private', 'public'))` (`ck_playlists_visibility_valid`) |
+| `created_at` | `DateTime(timezone=True)` | `False` | `func.now()` | Server UTC timestamp |
+| `updated_at` | `DateTime(timezone=True)` | `False` | `func.now()` | Server default `now()`, `onupdate=func.now()`, explicitly bumped on track add/remove/reorder |
+
+- **Indexes:** `ix_playlists_owner_id_updated_at` on `(owner_id, updated_at)` (serves `WHERE owner_id = :uid ORDER BY updated_at DESC, id ASC` via PostgreSQL backward index scan with zero `alembic check` reflection quirks).
+- **Schema Reconciliation Note (`cover_key`):** Earlier blueprint drafts (`TuneFlow_Technical_Blueprint.md` §6.1, `architecture-review.md` §6.1) included `cover_key TEXT NULL` on `playlists`. Because M5 has no custom playlist cover upload (artwork upload is M6 admin-only for albums/tracks), `cover_key` is intentionally omitted in `0004` to keep the schema minimal and free of dead columns.
+
+#### `playlist_tracks` (`backend/app/models/playlist.py`)
+| Column | Type | Nullable | Default | Constraints / Notes |
+|---|---|---|---|---|
+| `playlist_id` | `UUID(as_uuid=True)` | `False` | — | Composite PK (`pk_playlist_tracks`), `FK -> playlists.id ON DELETE CASCADE` |
+| `track_id` | `UUID(as_uuid=True)` | `False` | — | Composite PK (`pk_playlist_tracks`), `FK -> tracks.id ON DELETE CASCADE` |
+| `position` | `Integer` | `False` | — | `CHECK (position >= 0)` (`ck_playlist_tracks_position_non_negative`) |
+| `added_at` | `DateTime(timezone=True)` | `False` | `func.now()` | Server UTC timestamp |
+| `added_by` | `UUID(as_uuid=True)` | `True` | `None` | `FK -> users.id ON DELETE SET NULL` (`fk_playlist_tracks_added_by_users`) |
+
+- **Constraints & Indexes:**
+  - `PRIMARY KEY (playlist_id, track_id)` (`pk_playlist_tracks`) prevents duplicate tracks inside a playlist.
+  - `UNIQUE (playlist_id, position)` (`uq_playlist_tracks_playlist_id_position`) prevents duplicate ordering positions and backs `(playlist_id, position)` ordered scans without requiring a redundant non-unique index on the same pair.
+  - `ix_playlist_tracks_track_id` on `(track_id)` accelerates `tracks` cascade deletes and archival checks.
+- **Justification for `added_by`:** Kept nullable with `ON DELETE SET NULL` to align with `architecture-review.md` §6.1 and record insertion provenance cleanly; in M5 MVP, `added_by` is always populated with `current_user.id` (`== playlist.owner_id`).
+
+#### `liked_tracks` (`backend/app/models/library.py`)
+| Column | Type | Nullable | Default | Constraints / Notes |
+|---|---|---|---|---|
+| `user_id` | `UUID(as_uuid=True)` | `False` | — | Composite PK (`pk_liked_tracks`), `FK -> users.id ON DELETE CASCADE` |
+| `track_id` | `UUID(as_uuid=True)` | `False` | — | Composite PK (`pk_liked_tracks`), `FK -> tracks.id ON DELETE CASCADE` |
+| `created_at` | `DateTime(timezone=True)` | `False` | `func.now()` | Server UTC timestamp |
+
+- **Indexes:**
+  - `ix_liked_tracks_user_id_created_at` on `(user_id, created_at)` (PostgreSQL backward index scan serves `WHERE user_id = :uid ORDER BY created_at DESC`).
+  - `ix_liked_tracks_track_id` on `(track_id)` (supports FK cascade deletes).
+
+#### `play_events` (`backend/app/models/playback.py`)
+| Column | Type | Nullable | Default | Constraints / Notes |
+|---|---|---|---|---|
+| `id` | `UUID(as_uuid=True)` | `False` | `uuid.uuid4` | `PRIMARY KEY` (`pk_play_events`) |
+| `user_id` | `UUID(as_uuid=True)` | `False` | — | `FK -> users.id ON DELETE CASCADE` |
+| `track_id` | `UUID(as_uuid=True)` | `False` | — | `FK -> tracks.id ON DELETE CASCADE` |
+| `idempotency_key` | `String(64)` | `False` | — | `CHECK (length(btrim(idempotency_key)) > 0)` (`ck_play_events_idempotency_key_nonempty`) |
+| `started_at` | `DateTime(timezone=True)` | `False` | — | Client-reported UTC start timestamp (untrusted; sanity-bounded) |
+| `ended_at` | `DateTime(timezone=True)` | `True` | `None` | `CHECK (ended_at IS NULL OR ended_at >= started_at)` (`ck_play_events_ended_after_started`) |
+| `played_ms` | `Integer` | `False` | — | `CHECK (played_ms >= 0)` (`ck_play_events_played_ms_non_negative`) |
+| `source` | `String(50)` | `True` | `None` | Optional UI context allowlist (`home`, `album`, `artist`, `search`, `playlist`, `liked`, `recently_played`, `queue`, `player`) |
+| `created_at` | `DateTime(timezone=True)` | `False` | `func.now()` | Server-authoritative UTC insertion timestamp for retention pruning |
+
+- **Constraints & Indexes:**
+  - `UNIQUE (user_id, idempotency_key)` (`uq_play_events_user_id_idempotency_key`).
+  - `ix_play_events_user_id_started_at` on `(user_id, started_at)`.
+  - `ix_play_events_user_id_track_id_started_at` on `(user_id, track_id, started_at)` (speeds up per-track latest-occurrence collapse for `/me/recently-played`).
+  - `ix_play_events_created_at` on `(created_at)` (supports bounded retention cleanup).
+
+### 3.4 Deletion, Archival & Unpublish Semantics
+
+| Event | `liked_tracks` | `playlists` & `playlist_tracks` | `play_events` |
+|---|---|---|---|
+| **User deleted** (`DELETE FROM users`) | Rows cascade-deleted (`ON DELETE CASCADE`). | Owned `playlists` cascade-deleted, which cascades `playlist_tracks`. `added_by` on any other playlist becomes `NULL` (`ON DELETE SET NULL`). | Rows cascade-deleted (`ON DELETE CASCADE`). |
+| **Playlist deleted** (`DELETE /playlists/{id}`) | Unchanged. | `playlists` row deleted; `playlist_tracks` cascade-deleted (`ON DELETE CASCADE`). | Unchanged. |
+| **Track hard-deleted** (`DELETE FROM tracks`, e.g., admin cleanup of test/draft data) | Rows cascade-deleted (`ON DELETE CASCADE`). | Rows cascade-deleted (`ON DELETE CASCADE`). Sparse gaps in remaining `playlist_tracks.position` remain valid (`>= 0`, unique) and normalize on next reorder; `POST /tracks` always computes `COALESCE(MAX(position), -1) + 1`, never `COUNT(*)`. | Rows cascade-deleted (`ON DELETE CASCADE`). |
+| **Track unpublished (`draft`) or `archived`** | Row is **preserved** in DB (so re-publishing restores it), **excluded** from `GET /me/liked-tracks` and `GET /me/liked-tracks/ids`, **rejected** (`404`) on new `PUT /me/liked-tracks/{id}`, and **allowed** (`204`) on `DELETE /me/liked-tracks/{id}` so users can clean up stale items. | Row is **preserved** in DB, **excluded** from `GET /playlists/{id}` `tracks` and `track_count`, **rejected** (`404`) on `POST /playlists/{id}/tracks`, and **allowed** (`204`) on `DELETE /playlists/{id}/tracks/{track_id}`. During `PUT /playlists/{id}/tracks/order`, exact-set validation covers all visible (`published`) tracks while any hidden non-published rows are moved cleanly to trailing positions `K..N-1` (see §5). | Row is **preserved** in DB, **excluded** from `GET /me/recently-played`, and **rejected** (`404`) on new `POST /playback/events`. |
+
+---
+
+## 4. API Contracts & Authorization Matrix (`/api/v1`)
+
+All error responses use the standard `AppError` envelope:
+`{ "error": { "code": "...", "message": "...", "request_id": "..." } }`.
+All list endpoints use `PaginatedResponse[T]`:
+`{ "items": [...], "page": 1, "page_size": 20, "total": 0 }` (`page >= 1`, `1 <= page_size <= 50`).
+Every state-changing (`POST`, `PUT`, `PATCH`, `DELETE`) M5 route enforces `require_origin_and_referer` + `require_csrf` + `get_current_user`. Only `POST /tracks/{track_id}/playback-url` retains its M2/ADR-003 CSRF exemption.
+
+### 4.1 Endpoint & Authorization Matrix
+
+| Method & Path | Auth | CSRF & Origin | Owner / Visibility Rule | Status Codes |
+|---|---|---|---|---|
+| `GET /me/liked-tracks` | `get_current_user` | Safe (`GET`) | Scoped to `current_user.id` | `200`, `401`, `422` |
+| `GET /me/liked-tracks/ids` | `get_current_user` | Safe (`GET`) | Scoped to `current_user.id` | `200`, `401` |
+| `PUT /me/liked-tracks/{track_id}` | `get_current_user` | `Origin` + `require_csrf` | Session `user_id`; published track only | `204`, `401`, `403`, `404` |
+| `DELETE /me/liked-tracks/{track_id}` | `get_current_user` | `Origin` + `require_csrf` | Session `user_id`; idempotent | `204`, `401`, `403` |
+| `POST /playlists` | `get_current_user` | `Origin` + `require_csrf` | `owner_id = current_user.id` | `201`, `401`, `403`, `409`, `422` |
+| `GET /me/playlists` | `get_current_user` | Safe (`GET`) | Scoped to `owner_id == current_user.id` | `200`, `401`, `422` |
+| `GET /playlists/{playlist_id}` | `get_optional_auth_context` | Safe (`GET`) | Public -> anyone; Private -> owner only, else `404` | `200`, `404` |
+| `PATCH /playlists/{playlist_id}` | `get_current_user` | `Origin` + `require_csrf` | Owner only (`404` private/missing, `403` public non-owner) | `200`, `401`, `403`, `404`, `422` |
+| `DELETE /playlists/{playlist_id}` | `get_current_user` | `Origin` + `require_csrf` | Owner only (`404` private/missing, `403` public non-owner) | `204`, `401`, `403`, `404` |
+| `POST /playlists/{playlist_id}/tracks` | `get_current_user` | `Origin` + `require_csrf` | Owner only + published track (`409` duplicate/limit) | `201`, `401`, `403`, `404`, `409`, `422` |
+| `DELETE /playlists/{playlist_id}/tracks/{track_id}` | `get_current_user` | `Origin` + `require_csrf` | Owner only; idempotent | `204`, `401`, `403`, `404` |
+| `PUT /playlists/{playlist_id}/tracks/order` | `get_current_user` | `Origin` + `require_csrf` | Owner only; positive-offset 1:1 reorder | `200`, `401`, `403`, `404`, `409`, `422` |
+| `POST /tracks/{track_id}/playback-url` | Public (Published) | `Origin` + JSON + RL (**CSRF-Exempt**) | Preserved unchanged from M2 | `200`, `403`, `404`, `415`, `422`, `429`, `503` |
+| `POST /playback/events` | `get_current_user` | `Origin` + `require_csrf` + RL | Session `user_id`; published track; sanity + threshold | `201`, `200`, `401`, `403`, `404`, `409`, `422`, `429`, `503` |
+| `GET /me/recently-played` | `get_current_user` | Safe (`GET`) | Scoped to `current_user.id`; collapsed latest per track | `200`, `401`, `422` |
+
+### 4.2 Non-Disclosing Private Playlist Rule (`404` vs `403`)
+- If `playlist` does not exist OR (`playlist.visibility == "private"` and caller is anonymous or `caller.id != playlist.owner_id`): return **`404 Not Found`** (`code: "playlist_not_found"`, `"Playlist not found"`). Returning `404` consistently prevents a non-owner from distinguishing a private playlist UUID from a nonexistent UUID.
+- If `playlist.visibility == "public"`: the resource's existence is intentionally public by UUID URL. Non-owners may `GET /playlists/{playlist_id}` (`200`, with `is_owner: false`), while any authenticated non-owner attempting `PATCH`, `DELETE`, `POST /tracks`, `DELETE /tracks/{id}`, or `PUT /tracks/order` receives **`403 Forbidden`** (`code: "playlist_forbidden"`, `"You do not have permission to modify this playlist"`). Unauthenticated callers on unsafe endpoints always fail first at `get_current_user` with `401 unauthenticated` (after `Origin` + `CSRF`).
+
+### 4.3 Detailed Schemas
+
+#### Library (`modules/library/schemas.py`)
+- `LikedTrackItem`: `{ track: TrackSummary, liked_at: datetime }`
+- `LikedTrackIdsResponse`: `{ track_ids: list[uuid.UUID] }`
+- **Concurrency & Idempotency:** `PUT /me/liked-tracks/{track_id}` checks `CatalogRepository.get_published_track(track_id)` (`404` if absent/draft/archived) and executes PostgreSQL `INSERT ... ON CONFLICT (user_id, track_id) DO NOTHING`. Concurrent duplicate `PUT`s from double-clicks or multiple tabs produce exactly one row and both return `204 No Content` with zero `500` errors. Neither `PUT` nor `DELETE` ever accepts `user_id` from path, query, or body.
+
+#### Playlists (`modules/playlists/schemas.py`)
+- Limits & Validation:
+  - `name`: stripped `str`, `1..150` chars (`not name.strip()` rejected with `422`).
+  - `description`: optional `str`, stripped; empty string `""` normalized to `None`; `max_length=1000`.
+  - `visibility`: `Literal["private", "public"]`, default `"private"`.
+  - `MAX_PLAYLISTS_PER_USER = 100` (`409 playlist_limit_exceeded`).
+  - `MAX_PLAYLIST_TRACKS = 500` (`409 playlist_track_limit_exceeded`).
+- `PlaylistCreateRequest` (`extra="forbid"`): `{ name: str, description: str | None = None, visibility: Literal["private", "public"] = "private" }`
+- `PlaylistUpdateRequest` (`extra="forbid"`): `{ name: str | None = None, description: str | None = None, visibility: Literal["private", "public"] | None = None }` (using `model_fields_set` so explicit `description: null` clears the description while omitted `description` leaves it unchanged).
+- `PlaylistSummary`: `{ id: UUID, owner_id: UUID, owner_display_name: str, name: str, description: str | None, visibility: Literal["private", "public"], is_owner: bool, track_count: int, created_at: datetime, updated_at: datetime }`
+- `PlaylistTrackItem`: `{ track: TrackSummary, position: int, added_at: datetime }`
+- `PlaylistDetail(PlaylistSummary)`: `{ ..., tracks: list[PlaylistTrackItem] }`
+- `PlaylistTrackAddRequest` (`extra="forbid"`): `{ track_id: UUID }`
+- `PlaylistReorderRequest` (`extra="forbid"`): `{ track_ids: list[UUID] }` (Pydantic validator rejects duplicate UUIDs in `track_ids` with `422 validation_error`).
+
+#### Playback Events & History (`modules/playback/schemas.py`)
+- `PlayEventSource = Literal["home", "album", "artist", "search", "playlist", "liked", "recently_played", "queue", "player"]`
+- `PlayEventCreateRequest` (`extra="forbid"`):
+  - `track_id: UUID`
+  - `idempotency_key: str` (stripped, `8 <= len <= 64`, regex `^[A-Za-z0-9_-]{8,64}$`)
+  - `played_ms: int` (`ge=0`)
+  - `started_at: datetime` (timezone-aware; validated not `> now_utc + 5m` and not `< now_utc - 7d`)
+  - `ended_at: datetime | None = None` (if present, `ended_at >= started_at` and `<= now_utc + 5m`)
+  - `source: PlayEventSource | None = None`
+- `PlayEventRead`: `{ id: UUID, track_id: UUID, idempotency_key: str, started_at: datetime, ended_at: datetime | None, played_ms: int, source: str | None, created_at: datetime }`
+- `PlayEventRecordResponse`: `{ recorded: bool, reason: Literal["recorded", "deduplicated", "below_threshold"], event: PlayEventRead | None }`
+- `RecentlyPlayedItem`: `{ track: TrackSummary, played_at: datetime, played_ms: int, source: str | None }`
+
+---
+
+## 5. Transaction-Safe Playlist Reordering Algorithm
+
+### 5.1 Positive-Offset Protocol (`PUT /playlists/{playlist_id}/tracks/order`)
+
+PostgreSQL validates non-deferrable `UNIQUE (playlist_id, position)` constraints **row-by-row** during `UPDATE` execution, and `CHECK (position >= 0)` forbids temporary negative positions. Reordering therefore executes inside a single database transaction as follows:
+
+1. **Begin transaction** on `AsyncSession` (or savepoint/explicit transaction boundary).
+2. **Lock parent playlist row:**
+   ```sql
+   SELECT id, owner_id, visibility FROM playlists WHERE id = :playlist_id FOR UPDATE;
+   ```
+   - Missing or non-owner `private` -> rollback & raise `404 playlist_not_found`.
+   - Non-owner `public` -> rollback & raise `403 playlist_forbidden`.
+3. **Load existing playlist rows** (`SELECT pt.track_id, pt.position, t.status FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id WHERE pt.playlist_id = :playlist_id ORDER BY pt.position ASC`).
+   - Partition into `published_rows` (`status == 'published'`) and `hidden_rows` (`status != 'published'`, if any track was archived/unpublished after being added).
+4. **Validate exact-set completeness:**
+   - Reject duplicate IDs in `payload.track_ids` (`422 validation_error` in schema).
+   - Compare `payload.track_ids` against `[row.track_id for row in published_rows]`:
+     - If `len(payload.track_ids) != len(published_rows)` or `set(payload.track_ids) != {r.track_id for r in published_rows}` (missing IDs, extra IDs, or unknown track IDs): rollback & raise **`409 Conflict`** (`code: "playlist_tracks_mismatch"`, `"Submitted track_ids do not match current playlist tracks"`).
+5. **Empty / zero-visible-track shortcut:**
+   - If `len(published_rows) == 0` and `len(hidden_rows) == 0`: no `UPDATE` needed; return current empty `PlaylistDetail` (`200`).
+   - If `len(published_rows) == 0` and `len(hidden_rows) > 0`: return empty visible `PlaylistDetail` (`200`) without leaking hidden rows.
+6. **Compute safe positive offset & overflow guard:**
+   - Let `max_pos = max(row.position for row in all_rows)`.
+   - `offset = max_pos + 1` (always `>= 1`).
+   - **INT4 overflow guard:** Because `position` is 32-bit `INTEGER` (`max = 2_147_483_647`), verify `max_pos + offset <= 2_147_483_647` (guaranteed under normal `MAX_PLAYLIST_TRACKS = 500` because reorders compact to `0..N-1`; if corrupted/extreme `max_pos > 1_000_000_000`, compact sequentially above `max_pos` or compact safely from `max_pos + 1` -> `0..N-1` — or raise `409` if near `INT4_MAX`).
+7. **Phase 1 — Shift all existing rows strictly above current range:**
+   ```sql
+   UPDATE playlist_tracks
+   SET position = position + :offset
+   WHERE playlist_id = :playlist_id;
+   ```
+   - *Invariant proof:* Every old position is in `[0, max_pos]`. Every new temporary position is `old_pos + (max_pos + 1) >= max_pos + 1 > max_pos`. Regardless of the physical row visit order inside PostgreSQL, no shifted value can ever collide with an unshifted row (`<= max_pos`) or another shifted row (since `+ offset` is strictly monotonic), and every value remains `>= 1 > 0`.
+8. **Phase 2 — Assign dense final positions `0..N-1`:**
+   - Build target position map: `0..K-1` for `payload.track_ids` in requested order, followed by `K..N-1` for any `hidden_rows` in their prior relative order (`N = K + len(hidden_rows)`).
+   - Execute single atomic `CASE` update (parameterized by `track_id`):
+     ```sql
+     UPDATE playlist_tracks
+     SET position = CASE track_id
+       WHEN :tid_0 THEN 0
+       WHEN :tid_1 THEN 1
+       ...
+     END
+     WHERE playlist_id = :playlist_id;
+     ```
+   - *Invariant proof:* Because `N` distinct non-negative integers fit inside `[0, max_pos]`, `N <= max_pos + 1 = offset`, so every final position `0..N-1` is strictly `< offset`. Thus no final position can ever collide with any not-yet-updated Phase 1 row (`>= offset`) or any other distinct final position, and every value is `>= 0`.
+9. **Touch `playlists.updated_at = now_utc` and commit.**
+
+### 5.2 Concurrency & Isolation Behavior
+- **All playlist write paths** (`PATCH /playlists/{id}`, `DELETE /playlists/{id}`, `POST /playlists/{id}/tracks`, `DELETE /playlists/{id}/tracks/{track_id}`, `PUT /playlists/{id}/tracks/order`) acquire `SELECT ... FOR UPDATE` on `playlists` **first** before reading or mutating `playlist_tracks`.
+- Locking the parent `playlists` row in a consistent single-row order eliminates circular lock-order deadlocks between concurrent reorders or concurrent add + reorder operations.
+- Under PostgreSQL default `READ COMMITTED` isolation, a concurrent writer blocked on `FOR UPDATE` wakes up after the first transaction commits and immediately reads the newly committed `playlist_tracks` rows—returning `409 playlist_tracks_mismatch` if a concurrent add/remove invalidated the second client's `track_ids` snapshot, rather than silently overwriting or dropping a newly added track.
+- **Add-track position assignment:** `POST /playlists/{id}/tracks` computes `next_pos = COALESCE(MAX(position), -1) + 1` (never `COUNT(*)`, which breaks after deletions leave sparse positions) under the `FOR UPDATE` lock.
+- **Rollback safety:** Any exception between Phase 1 and Phase 2 rolls back the entire transaction atomically, restoring pre-reorder positions with zero partial state.
+
+---
+
+## 6. Playback Events Policy & Trust Boundary
+
+### 6.1 Trust Boundary & Security Rules
+1. **`played_ms`, `started_at`, `ended_at`, and `source` are untrusted client telemetry.** The server validates structural sanity and never treats `play_events` as authoritative proof of listening, billing, royalties, or compliance.
+2. **`user_id` is derived strictly from `get_current_user`** (authenticated opaque cookie session), never from client payload.
+3. **Anonymous playback preserved:** Anonymous visitors continue calling `POST /tracks/{track_id}/playback-url` (CSRF-exempt per ADR-003/ADR-010) and streaming audio uninterrupted. The frontend **only** calls `POST /playback/events` when `useAuthQuery()` has a resolved authenticated user (`user !== null`). Any unauthenticated call to `POST /playback/events` returns `401` (or `403` if missing CSRF).
+4. **Published tracks only:** Draft, archived, or missing `track_id` values return `404 track_not_found`.
+5. **Duration sanity bounds:** `0 <= played_ms <= track.duration_ms * 2` (since every published track satisfies `ck_tracks_published_complete` with `duration_ms > 0`). Values `< 0` or `> track.duration_ms * 2` fail with `422 validation_error`.
+6. **Rate limiting:** Add a 7th sliding-window limiter `playback_events` (`PLAYBACK_EVENTS_RATE_LIMIT = 30` per `60s` per `user_id`, falling back to IP) inside the bounded `RATE_LIMIT_MAX_TOTAL_BUCKETS = 20_000` budget (rebalancing weights across all 7 limiters so aggregate memory stays ~`16–20 MiB`).
+
+### 6.2 Meaningful-Play Threshold Policy
+- **Threshold formula (shared by frontend trigger and backend enforcement):**
+  $$\text{threshold\_ms} = \begin{cases} d & \text{if } d < 1000 \\ \min\left(30\,000,\; \max\left(1\,000,\; \lfloor d / 2 \rfloor\right)\right) & \text{if } d \ge 1000 \end{cases}$$
+  where $d = \text{track.duration\_ms}$.
+  - Examples: 4-minute track (`240,000 ms`) -> `30,000 ms` (30s); 40s track (`40,000 ms`) -> `20,000 ms` (50%); 1.5s track (`1,500 ms`) -> `1,000 ms`; 0.8s track (`800 ms`) -> `800 ms`.
+- If `0 <= played_ms < threshold_ms`, the backend returns `200 OK` (`recorded: false, reason: "below_threshold", event: null`) without inserting a row.
+
+### 6.3 Idempotency & Retry Behavior
+- The frontend generates one UUID v4 `idempotency_key` per logical play session.
+- Retrying a failed network / `5xx` request reuses the **exact same `idempotency_key`**.
+- The backend executes `INSERT ... ON CONFLICT (user_id, idempotency_key) DO NOTHING`:
+  - First valid request inserts 1 row and returns `201 Created` (`recorded: true, reason: "recorded"`).
+  - Duplicate `(user_id, idempotency_key)` for the same `track_id` returns `200 OK` (`recorded: true, reason: "deduplicated"`) with the existing event—never creating duplicate rows under retries or concurrent requests.
+  - Reusing the same `idempotency_key` for a *different* `track_id` returns `409 Conflict` (`idempotency_key_conflict`).
+  - Uniqueness is scoped to `(user_id, idempotency_key)`, so User A and User B using identical keys remain completely isolated.
+
+### 6.4 Measuring Elapsed Listening Time in `useAudioController.ts`
+Inspecting `frontend/src/features/player/useAudioController.ts` reveals why `audio.currentTime` must **not** be used as `played_ms`: seeking forward jumps `audio.currentTime` without actual listening, and `repeatMode === "one"` resets `audio.currentTime = 0` inside `handleEnded`.
+Instead, `useAudioController` maintains an imperative `playSessionRef` (never triggering 60fps Zustand/React re-renders):
+
+- **Fields:** `{ sessionKey, trackId, startedAtIso, accumulatedPlayMs, activeSegmentStartPerfMs, reported, inFlight }`.
+- **Excluded intervals:**
+  - **Paused (`pause`):** Flushes `performance.now() - activeSegmentStartPerfMs` into `accumulatedPlayMs` and clears `activeSegmentStartPerfMs = null`. Resuming (`playing`) restarts the segment timer using the **same** `sessionKey`.
+  - **Buffering (`waiting`) & errors (`error`):** Flushes active segment and clears `activeSegmentStartPerfMs = null`.
+  - **Seek jumps (`seeking` / `seeked`):** `seeking` flushes the pre-seek segment and clears `activeSegmentStartPerfMs = null`; `seeked`/`playing` restarts timing only if `!audio.paused`. Seek distances add `0 ms`.
+- **Track switch / queue advance / unmount:** Before loading a new track or on unmount, flushes `activeSegmentStartPerfMs`; if `!reported && accumulatedPlayMs >= thresholdMs` and user is authenticated, fires a single best-effort `POST /playback/events`, then resets `playSessionRef` for the next track.
+- **Repeat mode (`repeatMode === "one"`):** In `handleEnded`, flushes and reports the completing play session first, then allocates a **brand-new** `sessionKey` (`crypto.randomUUID()`) and resets `accumulatedPlayMs = 0` for the new loop iteration.
+- **Single request per session:** Checked on throttled `handleTimeUpdate` (250ms) and on `handleEnded`/track switch/unmount—fires **at most once** when crossing threshold (never polling every second). Retries transient `5xx`/network failures up to 2 times with the **same** `sessionKey`, and swallows telemetry errors silently so audio playback is never interrupted.
+
+### 6.5 Recently Played Ordering, Collapsing & Retention
+- **`GET /api/v1/me/recently-played`:** Collapses repeated plays of the same track to its **latest occurrence** (`ROW_NUMBER() OVER (PARTITION BY pe.track_id ORDER BY pe.started_at DESC, pe.id DESC) = 1`), joined with `tracks` (`WHERE tracks.status = 'published'`), ordered by `started_at DESC, id DESC`, paginated (`page`, `page_size <= 50`). Meanwhile `play_events` preserves full raw rows for future Phase 2 recommendation signals.
+- **Retention & DB growth (Risk R-10):** Addressed via (1) `POST /playback/events` per-user rate limit (`30/60s`), (2) single-event-per-play threshold gating, (3) `ix_play_events_created_at` index, and (4) a documented 90-day retention policy with an operator cleanup script (`scripts/cleanup_play_events.py`, analogous to `scripts/cleanup_sessions.py`) deleting rows older than `PLAY_EVENTS_RETENTION_DAYS=90` in bounded batches.
+
+---
+
+## 7. Frontend Integration Architecture
+
+### 7.1 Routing & Shell (`routes.tsx`, `AppShell.tsx`)
+| Route | Protection | Component | Notes |
+|---|---|---|---|
+| `/library` | `<ProtectedRoute>` | `LibraryPage` | Replaces M4 placeholder; shows user's playlists + create playlist form + quick links to `/liked` and `/recently-played` |
+| `/liked` | `<ProtectedRoute>` | `LikedTracksPage` | Paginated liked tracks with Play & Unlike actions |
+| `/recently-played` | `<ProtectedRoute>` | `RecentlyPlayedPage` | Paginated collapsed listening history with timestamps & Play/Like actions |
+| `/playlist/:playlistId` | Public (`AppShell`) | `PlaylistDetailPage` | Anonymous visitors can view `public` playlists; owners see edit/visibility/remove/reorder controls; non-owners or missing/private playlists show clean not-found/forbidden state |
+
+- **`AppShell.tsx`:** Desktop sidebar adds `Liked Tracks` (`/liked`) and `Recently Played` (`/recently-played`) under `Library` (`/library`). Mobile header retains compact navigation (`Home`, `Search`, `Library` + auth controls) so mobile viewports remain uncluttered while exposing all library sub-pages from `/library`. `<PlayerBar />` remains mounted in `<footer>` outside `<Outlet />`.
+- **Persistence expectation:** Database-backed user state (session, likes, playlists, track order, recently played) rehydrates cleanly on full page reload via TanStack Query. Active DOM `<audio>` playback persists across **SPA route navigation** and stops on full browser reload per browser lifecycle (ADR-004).
+
+### 7.2 TanStack Query Keys & Invalidation (`shared/api/library.ts`, `shared/api/playback.ts`)
+```ts
+export const libraryQueryKeys = {
+  all: ["library"] as const,
+  likedIds: ["library", "likedIds"] as const,
+  likedTracks: (page: number, pageSize: number) =>
+    ["library", "likedTracks", { page, pageSize }] as const,
+  myPlaylists: (page: number, pageSize: number) =>
+    ["library", "playlists", "mine", { page, pageSize }] as const,
+  playlistDetail: (playlistId: string) =>
+    ["library", "playlists", "detail", playlistId] as const,
+  recentlyPlayed: (page: number, pageSize: number) =>
+    ["library", "recentlyPlayed", { page, pageSize }] as const,
+} as const;
+```
+
+- **Optimistic vs. Invalidation-Based Choice:** Use **invalidation-based updates** (paired with `setQueryData` from authoritative server responses where returned, e.g., `PATCH /playlists/{id}` and `PUT /playlists/{id}/tracks/order`, and disabling mutation buttons while `isPending`).
+  - *Why:* Eliminates complex optimistic rollback logic on `401` expiry, `403`, `404` archived tracks, and `409` concurrent playlist edits, keeping TanStack Query as the single authoritative mirror of PostgreSQL (ADR-004).
+- **Invalidation rules:**
+  - `PUT`/`DELETE /me/liked-tracks/{id}` -> invalidate `["library", "likedIds"]` and `["library", "likedTracks"]`.
+  - `POST /playlists` -> invalidate `["library", "playlists", "mine"]`.
+  - `PATCH /playlists/{id}` -> `setQueryData(playlistDetail(id), updated)` + invalidate `["library", "playlists", "mine"]`.
+  - `DELETE /playlists/{id}` -> remove `playlistDetail(id)` + invalidate `["library", "playlists", "mine"]`.
+  - `POST` / `DELETE` playlist track & `PUT /playlists/{id}/tracks/order` -> `setQueryData` (on `PUT /order`) / invalidate `playlistDetail(id)` and `["library", "playlists", "mine"]` (updates `track_count` and `updated_at`).
+  - `POST /playback/events` (`recorded: true`) -> invalidate `["library", "recentlyPlayed"]`.
+  - **Auth boundary (`clearAuthState` in `shared/api/auth.ts`):** On logout or `401` expiry, remove `["library"]` queries immediately so no private playlists, likes, or history remain in memory across account switches.
+- **Accessible Reordering UI:** Provide keyboard-accessible **Move Up** and **Move Down** controls on each row in `PlaylistDetailPage` (disabled at boundaries and while `reorderMutation.isPending`) calling `PUT /playlists/{id}/tracks/order` directly. This avoids HTML5 drag-and-drop accessibility gaps and guarantees deterministic Playwright testing.
+
+---
+
+## 8. Operational & Security Considerations
+
+- **CSRF & Origin Preservation:** Every unsafe M5 route (`PUT`/`DELETE /me/liked-tracks/*`, `POST`/`PATCH`/`DELETE /playlists*`, `POST /playback/events`) mounts `require_origin_and_referer` + `require_csrf` and integrates seamlessly with `client.ts`'s single-retry `403 csrf_invalid` recovery and `401` session-expiry redirect.
+- **Logging Redaction:** `SensitiveDataFilter` continues scrubbing cookies/CSRF tokens/auth headers; M5 routes log only UUIDs (`user_id`, `playlist_id`, `track_id`) and outcomes, never raw cookies or user emails.
+- **Single-Worker MVP Constraint (ADR-005):** The new `playback_events` rate limiter shares `RATE_LIMIT_MAX_TOTAL_BUCKETS=20000` in process memory (`--workers 1`).
+- **Resolved vs. Remaining Decisions:**
+  - *Resolved:* Migration numbering (`0004` M5 / `0005` M6); omit `playlists.cover_key` in M5; `404` non-disclosing response for private playlists vs `403` for non-owner public writes; collapsed latest-occurrence `/me/recently-played`; invalidation-based cache updates + accessible Move Up/Down reorder buttons; `GET /me/liked-tracks/ids` helper for `TrackRow` heart state.
+  - *Open Parameter Tuning (recommended defaults provided):* `PLAY_EVENTS_RETENTION_DAYS=90`, `MAX_PLAYLISTS_PER_USER=100`, `MAX_PLAYLIST_TRACKS=500`, `PLAYBACK_EVENTS_RATE_LIMIT=30/60s`—configurable in `Settings` without schema changes.

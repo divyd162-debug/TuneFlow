@@ -155,27 +155,28 @@ Build strictly one milestone at a time. Each milestone ends with passing tests, 
 
 ---
 
-### Milestone M5 — Library, Playlists & Listening History
+### Milestone M5 — Library, Playlists & Listening History *(Planned)*
+- **Planning Docs:** [m5-architecture.md](m5-architecture.md) · [m5-implementation-plan.md](m5-implementation-plan.md) (`M5.1`–`M5.6`)
 - **Objective:** Enable authenticated listeners to like tracks, manage ordered playlists with positive-offset transactions, and view best-effort recently played history.
 - **Scope:**
-  - Alembic migration for `playlists`, `playlist_tracks` (`CHECK (position >= 0)`, `UNIQUE(playlist_id, position)`), `liked_tracks`, `play_events`.
-  - Implement `library` (`GET/PUT/DELETE /me/liked-tracks`), `playlists` (CRUD, add/remove track, transaction-safe positive-offset `PUT /playlists/{id}/tracks/order` validating that submitted `track_ids` match existing playlist tracks 1:1), and `playback` (`POST /playback/events`, `GET /me/recently-played`).
-  - Document and enforce `play_events` trust boundary: client-reported `played_ms` is treated as **untrusted best-effort input** (sanity-bounded and deduplicated via `idempotency_key`; never treated as authoritative proof of playback).
-  - Enforce MVP playlist visibility scope: **private** playlists (owner-only read/write) and **public** playlists accessible directly by UUID URL (`GET /playlists/{playlist_id}`); owner-only writes/reordering. Custom slugs, playlist discovery feeds, followers, and collaborative playlists remain post-MVP.
-  - Frontend `/library`, `/liked`, `/playlist/:id` (with reorder controls), and `/recently-played` pages.
+  - Alembic migration `0004_library_playlists_history.py` (`revision = "0004"`, `down_revision = "0003"`) for `playlists`, `playlist_tracks` (`CHECK (position >= 0)`, `UNIQUE(playlist_id, position)`), `liked_tracks`, and `play_events` (`UNIQUE(user_id, idempotency_key)`, `CHECK (played_ms >= 0)`).
+  - Implement `library` (`GET /me/liked-tracks`, `GET /me/liked-tracks/ids`, idempotent `PUT/DELETE /me/liked-tracks/{track_id}`), `playlists` (CRUD, add/remove track, transaction-safe positive-offset `PUT /playlists/{id}/tracks/order` locking `playlists FOR UPDATE` and validating 1:1 track completeness), and `playback` (`POST /playback/events` with rate limiting, `GET /me/recently-played` collapsed to latest play per track).
+  - Document and enforce `play_events` trust boundary: client-reported `played_ms` (plus `started_at`, `ended_at`, `source`) is treated as **untrusted best-effort input** (sanity-bounded `0 <= played_ms <= track.duration_ms * 2`, meaningful-play threshold enforced, and deduplicated via `(user_id, idempotency_key)`; never treated as authoritative proof of playback).
+  - Enforce MVP playlist visibility scope: **private** playlists (owner-only read/write, returning non-disclosing `404` to non-owners/anonymous) and **public** playlists accessible directly by UUID URL (`GET /playlists/{playlist_id}` with `403` on non-owner writes). Custom slugs, playlist discovery feeds, followers, and collaborative playlists remain post-MVP.
+  - Frontend `/library`, `/liked`, `/recently-played` (protected via `ProtectedRoute`), `/playlist/:playlistId` (public UUID read / owner edit + accessible Move Up/Down reorder controls), `AppShell` navigation, and `useAudioController` active-segment play-event reporting.
 - **Files / Modules Affected:**
   - `backend/alembic/versions/0004_library_playlists_history.py`
-  - `backend/app/models/{playlist,library,playback}.py`, `backend/app/modules/{library,playlists,playback}/*`
-  - `frontend/src/features/library/*`, `frontend/src/features/player/*` (play event reporting)
+  - `backend/app/models/{playlist,library,playback}.py`, `backend/app/modules/{library,playlists,playback}/*`, `backend/scripts/cleanup_play_events.py`
+  - `frontend/src/shared/api/{library,playback,auth}.ts`, `frontend/src/features/library/*`, `frontend/src/features/player/useAudioController.ts`, `frontend/src/app/{AppShell,routes}.tsx`
 - **Dependencies:** M2 (player progress) + M4 (auth).
 - **Acceptance Criteria:**
-  - Database-backed user data (authenticated session, liked tracks, playlists, track ordering, recently played) persists across a full browser reload.
-  - Reordering playlist tracks never produces negative positions (`CHECK (position >= 0)` holds at every step), never triggers duplicate position `IntegrityError`, and rejects incomplete, extra, or duplicate `track_ids` lists.
-  - User A cannot read or modify User B's private playlist (`404`/`403`), and cannot modify User B's public UUID-URL playlist (`403`); anonymous/other users can read public playlists by UUID URL.
-  - Play events apply sanity bounds to untrusted client `played_ms`, enforce threshold + `idempotency_key` deduplication.
+  - Database-backed user data (authenticated session, liked tracks, playlists, track ordering, recently played) persists across a full browser reload, while active `<audio>` playback continues uninterrupted across SPA navigation.
+  - Reordering playlist tracks never produces negative positions (`CHECK (position >= 0)` holds at every step), never triggers duplicate position `IntegrityError`, and rejects duplicate, missing, or extra `track_ids` lists.
+  - User A cannot read or modify User B's private playlist (non-disclosing `404`), and cannot modify User B's public UUID-URL playlist (`403`); anonymous/other users can read public playlists by UUID URL.
+  - Play events apply sanity bounds to untrusted client `played_ms`, enforce threshold + `(user_id, idempotency_key)` deduplication, and exclude paused/seeking intervals on the frontend.
 - **Required Tests:**
-  - Backend: idempotent like/unlike, duplicate track in playlist rejected (`409`), positive-offset reorder correctness (`CHECK (position >= 0)` verified), reorder rejection on missing/extra/duplicate `track_ids`, private playlist denial vs public UUID-URL read access (and write denial for non-owners), play-event deduplication and out-of-bounds `played_ms` handling.
-  - Frontend: optimistic/invalidated cache updates on like and playlist edits.
+  - Backend: migration `0004` upgrade/downgrade & constraints, idempotent/concurrent like/unlike, duplicate track in playlist rejected (`409`), positive-offset reorder correctness (`CHECK (position >= 0)` verified mid-transaction & rollback), concurrent reorder/add serialization, reorder rejection on duplicate (`422`) or missing/extra (`409`) `track_ids`, private playlist `404` vs public UUID-URL read access & non-owner `403`, play-event threshold/bounds/idempotency/cross-user isolation & rate limits.
+  - Frontend & E2E: invalidation-based cache updates on like and playlist edits, `useAudioController` stopwatch tests, `401` library cache purge, and Playwright `library.spec.ts` persistence/isolation/SPA-playback journeys.
 - **Expected Deliverables:** Library, playlist management, and best-effort listening history features end-to-end.
 
 ---
@@ -196,7 +197,7 @@ Build strictly one milestone at a time. Each milestone ends with passing tests, 
   - **Dockerfile & Local Dev Ownership:** M6 creates/updates **`backend/Dockerfile`** to include `ffmpeg`/`ffprobe` (running as non-root) and documents local developer installation of `ffprobe`/`ffmpeg`; M8 finalizes this **same** `backend/Dockerfile` for production (no competing backend Dockerfiles).
   - Verify real R2 CORS and browser byte-range seeking against a test bucket.
 - **Files / Modules Affected:**
-  - `backend/alembic/versions/0004_uploads.py`, `backend/app/modules/media/r2.py`, `backend/app/modules/admin/*`, `backend/Dockerfile`, `README.md` (FFprobe/FFmpeg dev setup)
+  - `backend/alembic/versions/0005_uploads.py` (`revision = "0005"`, `down_revision = "0004"`), `backend/app/modules/media/r2.py`, `backend/app/modules/admin/*`, `backend/Dockerfile`, `README.md` (FFprobe/FFmpeg dev setup)
   - `frontend/src/features/admin/*`
 - **Dependencies:** M2 (storage interface) + M4 (admin RBAC) + M3 (search index refresh).
 - **Acceptance Criteria:**
