@@ -261,10 +261,10 @@ Use UUID primary keys for externally addressable entities. Use UTC timestamps. A
 | `track_artists` | `track_id`, `artist_id`, `artist_order`, `credit_role` | Supports featured and multiple artists |
 | `genres` | `id`, `name`, `slug` | Genre catalog |
 | `track_genres` | `track_id`, `genre_id` | Many-to-many genre assignment |
-| `playlists` | `id`, `owner_id`, `name`, `description`, `cover_key`, `visibility`, `created_at`, `updated_at` | User playlists |
+| `playlists` | `id`, `owner_id`, `name`, `description`, `visibility`, `created_at`, `updated_at` | User playlists *(MVP omits `cover_key`; deferred post-MVP)* |
 | `playlist_tracks` | `playlist_id`, `track_id`, `position`, `added_at`, `added_by` | Ordered playlist contents |
 | `liked_tracks` | `user_id`, `track_id`, `created_at` | Liked tracks |
-| `play_events` | `id`, `user_id`, `track_id`, `started_at`, `ended_at`, `played_ms`, `source` | Listening history and basic analytics |
+| `play_events` | `id`, `user_id`, `track_id`, `idempotency_key`, `started_at`, `played_ms`, `source`, `created_at` | Listening history (`ended_at` omitted in MVP; `created_at` is authoritative) |
 
 ### 6.2 Relationships
 
@@ -285,18 +285,19 @@ Use UUID primary keys for externally addressable entities. Use UTC timestamps. A
 - `tracks.status` restricted to `draft`, `published`, or `archived`.
 - `tracks.duration_ms > 0` for publishable tracks.
 - `tracks.size_bytes > 0` for uploaded tracks.
-- `playlist_tracks` primary key `(playlist_id, track_id)` to prevent duplicate track entries in a playlist for MVP; unique `(playlist_id, position)`.
+- `playlist_tracks` primary key `(playlist_id, track_id)` to prevent duplicate track entries in a playlist for MVP; unique `(playlist_id, position)`; `CHECK (position >= 0)`.
 - `liked_tracks` primary key `(user_id, track_id)`.
-- Index `tracks.status`, `tracks.album_id`, `albums.artist_id`, `track_artists.artist_id`, `play_events(user_id, started_at DESC)`, and `playlist_tracks(playlist_id, position)`.
+- `play_events` unique `(user_id, idempotency_key)` and `CHECK (played_ms >= 0)`.
+- Index `tracks.status`, `tracks.album_id`, `albums.artist_id`, `track_artists.artist_id`, `play_events(user_id, created_at)`, `play_events(user_id, track_id, created_at)`, `play_events(created_at)`, and `playlist_tracks(playlist_id, position)`.
 - Add PostgreSQL full-text search vector/index for track title, album title, and artist name. Search across joined entities using a maintained search document or a query strategy tested with realistic catalog data.
 
-### 6.4 Playlist reordering
+### 6.4 Playlist reordering and quotas
 
-For MVP, use integer `position` values. When reordering, perform the update inside a transaction and use a collision-safe strategy (for example, temporarily offset positions or rewrite the ordered list in one transaction). Validate that every submitted track belongs to the requested operation and that the caller owns the playlist.
+For MVP, use integer `position` values (`0..N-1`). Lock the parent `playlists` row (`FOR UPDATE`), validate exact 1:1 track-set completeness, verify `max_position` + positive offset fits PostgreSQL `INTEGER` (rejecting overflow pre-write with `409 playlist_position_space_exhausted`), and execute a two-phase positive-offset update inside one transaction. Enforce per-user playlist creation quotas (`MAX_PLAYLISTS_PER_USER = 100`) atomically by locking the owning `users` row (`FOR UPDATE`) before counting and inserting.
 
 ### 6.5 Playback history policy
 
-Do not record every progress event every second. Record a play event when playback crosses a meaningful threshold (for example, 20–30 seconds or 50% of a short track), and optionally record a final completion event. Make the threshold configurable and document it. Deduplicate accidental repeated event submissions with an idempotency key or a short time-window rule.
+Do not record every progress event every second. Record a single play event per logical play session when active playback crosses a meaningful threshold (`min(30s, max(1s, 50% of track duration))`; `ended_at` is omitted in MVP since no post-threshold update protocol exists). Deduplicate retries strictly via `(user_id, idempotency_key)`, returning `409 Conflict` if the same key is reused with a different canonical payload (`track_id`, `played_ms`, `started_at`, `source`). Use server-generated `play_events.created_at` (never untrusted client `started_at`) for recently played ordering and `played_at`, and enforce a per-user sliding-window rate limit (`30/60s`).
 
 ---
 
@@ -345,6 +346,7 @@ The playback URL endpoint must not expose raw storage credentials or unrestricte
 | Method | Endpoint | Auth | Purpose |
 |---|---|---|---|
 | `GET` | `/me/liked-tracks` | Listener | List liked tracks |
+| `GET` | `/me/liked-tracks/ids` | Listener | List liked track UUIDs for client UI state |
 | `PUT` | `/me/liked-tracks/{track_id}` | Listener | Like a track; idempotent |
 | `DELETE` | `/me/liked-tracks/{track_id}` | Listener | Unlike a track; idempotent |
 | `GET` | `/me/playlists` | Listener | List owned/accessible playlists |

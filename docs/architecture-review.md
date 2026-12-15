@@ -113,10 +113,10 @@ All primary keys use `UUID` (unless composite PK). All timestamps use `TIMESTAMP
 | **`track_artists`** | `track_id` UUID, `artist_id` UUID, `artist_order` INTEGER NOT NULL DEFAULT 0, `credit_role` VARCHAR(30) NOT NULL DEFAULT `'primary'` | PK `(track_id, artist_id)`; FK `track_id -> tracks.id ON DELETE CASCADE`; FK `artist_id -> artists.id ON DELETE RESTRICT`; `CHECK (artist_order >= 0)`; `CHECK (credit_role IN ('primary', 'featured', 'producer'))`; `INDEX(artist_id)` |
 | **`genres`** | `id` UUID PK, `name` VARCHAR(100) NOT NULL, `slug` VARCHAR(100) NOT NULL | `UNIQUE(name)`, `UNIQUE(slug)` |
 | **`track_genres`** | `track_id` UUID, `genre_id` UUID | PK `(track_id, genre_id)`; FK `track_id -> tracks.id ON DELETE CASCADE`; FK `genre_id -> genres.id ON DELETE CASCADE` |
-| **`playlists`** | `id` UUID PK, `owner_id` UUID NOT NULL, `name` VARCHAR(150) NOT NULL, `description` TEXT NULL, `cover_key` TEXT NULL, `visibility` VARCHAR(20) NOT NULL DEFAULT `'private'`, `created_at` TIMESTAMPTZ, `updated_at` TIMESTAMPTZ | FK `owner_id -> users.id ON DELETE CASCADE`; `CHECK (visibility IN ('private', 'public'))`; `INDEX(owner_id)` |
-| **`playlist_tracks`** | `playlist_id` UUID, `track_id` UUID, `position` INTEGER NOT NULL, `added_at` TIMESTAMPTZ, `added_by` UUID NULL | PK `(playlist_id, track_id)`; `UNIQUE(playlist_id, position)`; `CHECK (position >= 0)`; FK `playlist_id -> playlists.id ON DELETE CASCADE`; FK `track_id -> tracks.id ON DELETE CASCADE`; FK `added_by -> users.id ON DELETE SET NULL`; `INDEX(playlist_id, position)` |
-| **`liked_tracks`** | `user_id` UUID, `track_id` UUID, `created_at` TIMESTAMPTZ | PK `(user_id, track_id)`; FK `user_id -> users.id ON DELETE CASCADE`; FK `track_id -> tracks.id ON DELETE CASCADE`; `INDEX(user_id, created_at DESC)` |
-| **`play_events`** | `id` UUID PK, `user_id` UUID NOT NULL, `track_id` UUID NOT NULL, `idempotency_key` VARCHAR(64) NOT NULL, `started_at` TIMESTAMPTZ NOT NULL, `ended_at` TIMESTAMPTZ NULL, `played_ms` INTEGER NOT NULL, `source` VARCHAR(50) NULL | FK `user_id -> users.id ON DELETE CASCADE`; FK `track_id -> tracks.id ON DELETE CASCADE`; `UNIQUE(user_id, idempotency_key)`; `CHECK (played_ms >= 0)`; `INDEX(user_id, started_at DESC)` |
+| **`playlists`** | `id` UUID PK, `owner_id` UUID NOT NULL, `name` VARCHAR(150) NOT NULL, `description` TEXT NULL, `visibility` VARCHAR(20) NOT NULL DEFAULT `'private'`, `created_at` TIMESTAMPTZ, `updated_at` TIMESTAMPTZ *(early `cover_key` deferred post-MVP)* | FK `owner_id -> users.id ON DELETE CASCADE`; `CHECK (visibility IN ('private', 'public'))`; `CHECK (length(btrim(name)) > 0)`; `INDEX(owner_id, updated_at)` |
+| **`playlist_tracks`** | `playlist_id` UUID, `track_id` UUID, `position` INTEGER NOT NULL, `added_at` TIMESTAMPTZ, `added_by` UUID NULL | PK `(playlist_id, track_id)`; `UNIQUE(playlist_id, position)`; `CHECK (position >= 0)`; FK `playlist_id -> playlists.id ON DELETE CASCADE`; FK `track_id -> tracks.id ON DELETE CASCADE`; FK `added_by -> users.id ON DELETE SET NULL`; `INDEX(track_id)` |
+| **`liked_tracks`** | `user_id` UUID, `track_id` UUID, `created_at` TIMESTAMPTZ | PK `(user_id, track_id)`; FK `user_id -> users.id ON DELETE CASCADE`; FK `track_id -> tracks.id ON DELETE CASCADE`; `INDEX(user_id, created_at)`, `INDEX(track_id)` |
+| **`play_events`** | `id` UUID PK, `user_id` UUID NOT NULL, `track_id` UUID NOT NULL, `idempotency_key` VARCHAR(64) NOT NULL, `started_at` TIMESTAMPTZ NOT NULL, `played_ms` INTEGER NOT NULL, `source` VARCHAR(50) NULL, `created_at` TIMESTAMPTZ NOT NULL *(MVP omits `ended_at`)* | FK `user_id -> users.id ON DELETE CASCADE`; FK `track_id -> tracks.id ON DELETE CASCADE`; `UNIQUE(user_id, idempotency_key)`; `CHECK (played_ms >= 0)`; `INDEX(user_id, created_at)`, `INDEX(user_id, track_id, created_at)`, `INDEX(created_at)` |
 | **`uploads`** *(Added)* | `id` UUID PK, `uploaded_by` UUID NOT NULL, `asset_type` VARCHAR(20) NOT NULL, `object_key` TEXT NOT NULL, `expected_content_type` VARCHAR(100) NOT NULL, `max_bytes` BIGINT NOT NULL, `status` VARCHAR(20) NOT NULL DEFAULT `'pending'`, `failure_reason` TEXT NULL, `created_at` TIMESTAMPTZ, `expires_at` TIMESTAMPTZ NOT NULL, `completed_at` TIMESTAMPTZ NULL | FK `uploaded_by -> users.id ON DELETE CASCADE`; `UNIQUE(object_key)`; `CHECK (asset_type IN ('audio', 'artwork'))`; `CHECK (status IN ('pending', 'completed', 'rejected', 'expired'))` |
 
 ### 6.2 Track Publication & License `CHECK` Constraints (PostgreSQL NULL & Whitespace-Safe)
@@ -143,13 +143,14 @@ In addition, the backend Pydantic schema and publish service strip whitespace an
 - **Evaluation:** Replacing the single `albums.artist_id` foreign key with `album_artists` (`album_id`, `artist_id`, `artist_order`, `credit_role`) supports multiple credited artists on both albums (collaborative albums, split EPs, compilations) and tracks (`track_artists`), without maintaining two competing sources of truth (`albums.artist_id` drifting from `album_artists`).
 - **Invariant:** The catalog/admin service enforces that every album has at least one primary artist in `album_artists` and every published track has at least one credited artist in `track_artists`.
 
-### 6.4 Transaction-Safe Playlist Reordering (`CHECK (position >= 0)`)
+### 6.4 Transaction-Safe Playlist Reordering, Quotas & Overflow Guard (`CHECK (position >= 0)`)
 
 Temporary negative positions would violate `CHECK (position >= 0)`. Instead, `PUT /playlists/{id}/tracks/order` executes inside a single database transaction using a **positive-offset strategy**:
-1. Lock the playlist row (`SELECT id FROM playlists WHERE id = :id FOR UPDATE`) to serialize concurrent reorders.
-2. Load current `track_id`s and validate **1:1 exact-set completeness** (submitted `track_ids` contains no duplicates, no missing existing tracks, and no extra/unknown track IDs).
-3. Compute `offset = max_existing_position + 1` (always `>= 1`). Update all rows: `SET position = position + :offset`—every new position is strictly greater than any old position, avoiding `UNIQUE(playlist_id, position)` collisions while staying `>= 0`.
-4. Assign final positions `0, 1, ..., N - 1` (all `< offset`), preserving both `UNIQUE(playlist_id, position)` and `CHECK (position >= 0)` at every row write.
+1. Lock the playlist row (`SELECT id FROM playlists WHERE id = :id FOR UPDATE`) to serialize concurrent writes (creation quota `MAX_PLAYLISTS_PER_USER = 100` separately locks the owning `users` row `FOR UPDATE` before counting/inserting).
+2. Load current `track_id`s and validate **1:1 exact-set completeness** (submitted `track_ids` contains no duplicates, no missing visible tracks, and no extra/unknown track IDs).
+3. Verify `max_existing_position <= (INT4_MAX - 1) // 2` (`1_073_741_823`) so `position + offset` stays within PostgreSQL `INTEGER`; otherwise abort **before any update** with `409 playlist_position_space_exhausted` (same pre-check on `POST /playlists/{id}/tracks` append). Compute `offset = max_existing_position + 1` (always `>= 1`).
+4. Update all rows: `SET position = position + :offset`—every new position is strictly greater than any old position, avoiding `UNIQUE(playlist_id, position)` collisions while staying `>= 0`.
+5. Assign final positions `0, 1, ..., N - 1` (all `< offset`), preserving both `UNIQUE(playlist_id, position)` and `CHECK (position >= 0)` at every row write.
 
 ### 6.5 Search Index Maintenance (`tracks.search_vector`)
 
@@ -161,9 +162,9 @@ Temporary negative positions would violate `CHECK (position >= 0)`. Instead, `PU
   4. `track_artists` (or `album_artists`) relationships are added, removed, or replaced -> recompute affected track(s).
 - A CLI command (`recompute_search_vectors --all`) handles initial seeding and recovery. `albums.title` and `artists.name` also have dedicated search indexes for direct album/artist search results.
 
-### 6.6 `play_events` Trust Boundary
+### 6.6 `play_events` Trust Boundary & Idempotency
 
-Client-reported `played_ms` (along with `started_at`, `ended_at`, and `source`) is **untrusted client input**. The backend applies basic sanity bounds (e.g., `0 <= played_ms <= track.duration_ms * 2`, published track check, threshold check, and `(user_id, idempotency_key)` deduplication) and uses these events strictly for **best-effort listening history ("Recently Played") and future recommendation signals**—never as authoritative proof of playback (e.g., billing, royalties, or compliance audits).
+Client-reported `played_ms`, `started_at`, and `source` are **untrusted client input** (`ended_at` is omitted in MVP). The backend applies basic sanity bounds (`0 <= played_ms <= track.duration_ms * 2`, published track check, meaningful-play threshold check), enforces a per-user `30/60s` sliding-window rate limit (`429`/`503` + `Retry-After`), uses server-generated `created_at` (never untrusted `started_at`) for `GET /me/recently-played` ordering and `played_at`, and enforces full canonical `(user_id, idempotency_key)` deduplication (`200` if identical `track_id`, `played_ms`, UTC `started_at`, and `source`; `409 idempotency_key_conflict` if any field differs). Events are strictly for **best-effort listening history ("Recently Played") and future recommendation signals**—never authoritative proof of playback (e.g., billing, royalties, or compliance audits). *(See finalized details in [m5-architecture.md](file:///Users/divyadesai/Desktop/TuneFlow/docs/m5-architecture.md).)*
 
 ---
 
@@ -215,10 +216,10 @@ Paginated lists return `{ "items": [...], "page": 1, "page_size": 20, "total": 0
 | **Catalog** | `GET /genres` | Optional | Genre list |
 | **Search** | `GET /search?q=&page=&page_size=` | Optional | Ranked `{ tracks, albums, artists }` |
 | **Playback** | `POST /tracks/{id}/playback-url` | Public (Published Only, **CSRF-Exempt** + Origin + Rate Limit) | Non-mutating read-URL request: exempt from CSRF token, enforces strict `Origin`, `Content-Type: application/json`, and trusted-proxy-aware rate limit (`429`) -> `{ url, expires_at }` |
-| **Playback** | `POST /playback/events` | Listener | `{ track_id, idempotency_key, played_ms, started_at, source }` -> `201` (client `played_ms` treated as untrusted best-effort input) |
-| **Playback** | `GET /me/recently-played` | Listener | Paginated recent unique/ordered play history |
+| **Playback** | `POST /playback/events` | Listener | `{ track_id, idempotency_key, played_ms, started_at, source }` -> `201`/`200` (untrusted input; `409` on key/payload conflict; `30/60s` per-user RL) |
+| **Playback** | `GET /me/recently-played` | Listener | Paginated recent unique track history ordered by server `created_at DESC` |
 | **Media (Dev)** | `GET/HEAD /media/{object_key}` | Signed/Dev | Streams local file (`200`, `206`, `416`) |
-| **Library** | `GET /me/liked-tracks` | Listener | Paginated liked tracks |
+| **Library** | `GET /me/liked-tracks`, `/ids` | Listener | Paginated liked tracks and liked track UUID list |
 | **Library** | `PUT/DELETE /me/liked-tracks/{id}` | Listener | Idempotent like (`204`) / unlike (`204`) |
 | **Playlists** | `GET /me/playlists`, `POST /playlists` | Listener | List owned playlists / create playlist (`201`) |
 | **Playlists** | `GET /playlists/{id}` | Owner or Public UUID | Returns playlist if owned by caller or `visibility == 'public'` (no custom slugs/discovery in MVP) |

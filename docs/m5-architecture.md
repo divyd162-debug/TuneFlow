@@ -39,13 +39,13 @@ flowchart TB
   subgraph Browser["Browser (React 19 + TypeScript SPA)"]
     Pages["Routes\n• /library, /liked, /recently-played (ProtectedRoute)\n• /playlist/:playlistId (Public UUID or Owner)"]
     RQ["TanStack Query\n(libraryQueryKeys + authQueryKeys)"]
-    Player["PlayerBar + useAudioController\n• Single persistent <audio>\n• Active-segment stopwatch (performance.now())\n• Per-session idempotency_key (crypto.randomUUID())"]
+    Player["PlayerBar + useAudioController\n• Single persistent <audio>\n• Active-segment stopwatch (performance.now())\n• User-bound playSessionRef + frozen payload retries"]
     Client["shared/api/client.ts\n• credentials: include + in-memory X-CSRF-Token\n• skipCsrf: true ONLY on /tracks/{id}/playback-url"]
   end
 
   subgraph Backend["FastAPI Modular Monolith (--workers 1)"]
     Sec["core/security.py + auth/dependencies.py\n• require_origin_and_referer\n• require_csrf (session-bound)\n• get_optional_auth_context / get_current_user"]
-    RL["core/rate_limit.py\n(Bounded buckets: playback_ip + playback_events_user + auth limiters)"]
+    RL["core/rate_limit.py\n(Bounded 7-limiter budget: playback_ip + playback_events (per-user) + 5 auth limiters)"]
     LibMod["modules/library/\n(/me/liked-tracks, /me/liked-tracks/ids)"]
     PlMod["modules/playlists/\n(/playlists, /me/playlists, /playlists/{id}/tracks*)"]
     PlayMod["modules/playback/\n(/tracks/{id}/playback-url, /playback/events, /me/recently-played)"]
@@ -127,7 +127,6 @@ erDiagram
     uuid track_id FK
     varchar_64 idempotency_key
     timestamptz started_at
-    timestamptz ended_at
     integer played_ms
     varchar_50 source
     timestamptz created_at
@@ -185,16 +184,16 @@ All constraint and index names conform to `NAMING_CONVENTION` in `backend/app/co
 | `user_id` | `UUID(as_uuid=True)` | `False` | — | `FK -> users.id ON DELETE CASCADE` |
 | `track_id` | `UUID(as_uuid=True)` | `False` | — | `FK -> tracks.id ON DELETE CASCADE` |
 | `idempotency_key` | `String(64)` | `False` | — | `CHECK (length(btrim(idempotency_key)) > 0)` (`ck_play_events_idempotency_key_nonempty`) |
-| `started_at` | `DateTime(timezone=True)` | `False` | — | Client-reported UTC start timestamp (untrusted; sanity-bounded) |
-| `ended_at` | `DateTime(timezone=True)` | `True` | `None` | `CHECK (ended_at IS NULL OR ended_at >= started_at)` (`ck_play_events_ended_after_started`) |
+| `started_at` | `DateTime(timezone=True)` | `False` | — | Client-reported UTC start timestamp (untrusted diagnostic metadata only; never used for ordering) |
 | `played_ms` | `Integer` | `False` | — | `CHECK (played_ms >= 0)` (`ck_play_events_played_ms_non_negative`) |
 | `source` | `String(50)` | `True` | `None` | Optional UI context allowlist (`home`, `album`, `artist`, `search`, `playlist`, `liked`, `recently_played`, `queue`, `player`) |
-| `created_at` | `DateTime(timezone=True)` | `False` | `func.now()` | Server-authoritative UTC insertion timestamp for retention pruning |
+| `created_at` | `DateTime(timezone=True)` | `False` | `func.now()` | Authoritative server-generated UTC recording timestamp (used for `played_at`, ordering, and retention) |
 
+- **Design Note (`ended_at` omitted):** Because the frontend submits a single event when the meaningful-play threshold is crossed (and playback may continue afterwards) without an event-update protocol, `ended_at` is intentionally excluded from the MVP schema, ORM, and API contracts.
 - **Constraints & Indexes:**
   - `UNIQUE (user_id, idempotency_key)` (`uq_play_events_user_id_idempotency_key`).
-  - `ix_play_events_user_id_started_at` on `(user_id, started_at)`.
-  - `ix_play_events_user_id_track_id_started_at` on `(user_id, track_id, started_at)` (speeds up per-track latest-occurrence collapse for `/me/recently-played`).
+  - `ix_play_events_user_id_created_at` on `(user_id, created_at)` (serves chronological history queries via backward index scan).
+  - `ix_play_events_user_id_track_id_created_at` on `(user_id, track_id, created_at)` (serves per-track latest-occurrence collapse in `GET /me/recently-played`).
   - `ix_play_events_created_at` on `(created_at)` (supports bounded retention cleanup).
 
 ### 3.4 Deletion, Archival & Unpublish Semantics
@@ -266,14 +265,13 @@ Every state-changing (`POST`, `PUT`, `PATCH`, `DELETE`) M5 route enforces `requi
 - `PlayEventSource = Literal["home", "album", "artist", "search", "playlist", "liked", "recently_played", "queue", "player"]`
 - `PlayEventCreateRequest` (`extra="forbid"`):
   - `track_id: UUID`
-  - `idempotency_key: str` (stripped, `8 <= len <= 64`, regex `^[A-Za-z0-9_-]{8,64}$`)
+  - `idempotency_key: str` (trimmed, `8 <= len <= 64`, regex `^[A-Za-z0-9_-]{8,64}$`)
   - `played_ms: int` (`ge=0`)
-  - `started_at: datetime` (timezone-aware; validated not `> now_utc + 5m` and not `< now_utc - 7d`)
-  - `ended_at: datetime | None = None` (if present, `ended_at >= started_at` and `<= now_utc + 5m`)
+  - `started_at: datetime` (timezone-aware, normalized to UTC; validated not `> now_utc + 5m` and not `< now_utc - 7d`; stored as diagnostic metadata only, never used for ordering)
   - `source: PlayEventSource | None = None`
-- `PlayEventRead`: `{ id: UUID, track_id: UUID, idempotency_key: str, started_at: datetime, ended_at: datetime | None, played_ms: int, source: str | None, created_at: datetime }`
+- `PlayEventRead`: `{ id: UUID, track_id: UUID, idempotency_key: str, started_at: datetime, played_ms: int, source: str | None, created_at: datetime }`
 - `PlayEventRecordResponse`: `{ recorded: bool, reason: Literal["recorded", "deduplicated", "below_threshold"], event: PlayEventRead | None }`
-- `RecentlyPlayedItem`: `{ track: TrackSummary, played_at: datetime, played_ms: int, source: str | None }`
+- `RecentlyPlayedItem`: `{ track: TrackSummary, played_at: datetime, played_ms: int, source: str | None }` *(where `played_at` is server-generated `play_events.created_at`)*
 
 ---
 
@@ -299,10 +297,12 @@ PostgreSQL validates non-deferrable `UNIQUE (playlist_id, position)` constraints
 5. **Empty / zero-visible-track shortcut:**
    - If `len(published_rows) == 0` and `len(hidden_rows) == 0`: no `UPDATE` needed; return current empty `PlaylistDetail` (`200`).
    - If `len(published_rows) == 0` and `len(hidden_rows) > 0`: return empty visible `PlaylistDetail` (`200`) without leaking hidden rows.
-6. **Compute safe positive offset & overflow guard:**
+6. **Compute safe positive offset & concrete `INT4` overflow guard:**
+   - Let `PG_INT4_MAX = 2_147_483_647` and `MAX_SAFE_PLAYLIST_POSITION = (PG_INT4_MAX - 1) // 2` (`1_073_741_823`).
    - Let `max_pos = max(row.position for row in all_rows)`.
-   - `offset = max_pos + 1` (always `>= 1`).
-   - **INT4 overflow guard:** Because `position` is 32-bit `INTEGER` (`max = 2_147_483_647`), verify `max_pos + offset <= 2_147_483_647` (guaranteed under normal `MAX_PLAYLIST_TRACKS = 500` because reorders compact to `0..N-1`; if corrupted/extreme `max_pos > 1_000_000_000`, compact sequentially above `max_pos` or compact safely from `max_pos + 1` -> `0..N-1` — or raise `409` if near `INT4_MAX`).
+   - Compute `offset = max_pos + 1` (always `>= 1`).
+   - **Concrete overflow policy:** Verify all intermediate Phase 1 values (`max_pos + offset = 2 * max_pos + 1`) fit inside PostgreSQL `INTEGER` (`<= PG_INT4_MAX`, i.e., `max_pos <= MAX_SAFE_PLAYLIST_POSITION`). If `max_pos > MAX_SAFE_PLAYLIST_POSITION`, **abort immediately before executing any position updates** and raise **`409 Conflict`** (`code: "playlist_position_space_exhausted"`, `"Playlist position range exhausted"`).
+   - **Equivalent append guard:** Before appending a new track in `POST /playlists/{id}/tracks` (under `SELECT ... FOR UPDATE`), compute `next_pos = max_pos + 1` (or `0` if empty). If `next_pos > MAX_SAFE_PLAYLIST_POSITION`, reject **before inserting** with **`409 Conflict`** (`code: "playlist_position_space_exhausted"`). This guarantees no append can ever create a position that cannot be safely reordered.
 7. **Phase 1 — Shift all existing rows strictly above current range:**
    ```sql
    UPDATE playlist_tracks
@@ -325,24 +325,34 @@ PostgreSQL validates non-deferrable `UNIQUE (playlist_id, position)` constraints
    - *Invariant proof:* Because `N` distinct non-negative integers fit inside `[0, max_pos]`, `N <= max_pos + 1 = offset`, so every final position `0..N-1` is strictly `< offset`. Thus no final position can ever collide with any not-yet-updated Phase 1 row (`>= offset`) or any other distinct final position, and every value is `>= 0`.
 9. **Touch `playlists.updated_at = now_utc` and commit.**
 
-### 5.2 Concurrency & Isolation Behavior
-- **All playlist write paths** (`PATCH /playlists/{id}`, `DELETE /playlists/{id}`, `POST /playlists/{id}/tracks`, `DELETE /playlists/{id}/tracks/{track_id}`, `PUT /playlists/{id}/tracks/order`) acquire `SELECT ... FOR UPDATE` on `playlists` **first** before reading or mutating `playlist_tracks`.
-- Locking the parent `playlists` row in a consistent single-row order eliminates circular lock-order deadlocks between concurrent reorders or concurrent add + reorder operations.
-- Under PostgreSQL default `READ COMMITTED` isolation, a concurrent writer blocked on `FOR UPDATE` wakes up after the first transaction commits and immediately reads the newly committed `playlist_tracks` rows—returning `409 playlist_tracks_mismatch` if a concurrent add/remove invalidated the second client's `track_ids` snapshot, rather than silently overwriting or dropping a newly added track.
-- **Add-track position assignment:** `POST /playlists/{id}/tracks` computes `next_pos = COALESCE(MAX(position), -1) + 1` (never `COUNT(*)`, which breaks after deletions leave sparse positions) under the `FOR UPDATE` lock.
-- **Rollback safety:** Any exception between Phase 1 and Phase 2 rolls back the entire transaction atomically, restoring pre-reorder positions with zero partial state.
+### 5.2 Concurrency, Quota Locking & Isolation Behavior
+- **Concurrent Playlist Creation Quota (`POST /playlists`, `MAX_PLAYLISTS_PER_USER = 100`):**
+  1. Begin a database transaction.
+  2. Lock the owning user row: `SELECT id FROM users WHERE id = :user_id FOR UPDATE`.
+  3. Count existing playlists: `SELECT count(*) FROM playlists WHERE owner_id = :user_id`.
+  4. If `count >= settings.max_playlists_per_user`: rollback and raise **`409 Conflict`** (`code: "playlist_limit_exceeded"`).
+  5. Insert the new `Playlist` row and commit within the same transaction.
+- **Consistent Lock Ordering:**
+  - `POST /playlists` locks only the `users` row (`FOR UPDATE`).
+  - All playlist mutations (`PATCH /playlists/{id}`, `DELETE /playlists/{id}`, `POST /playlists/{id}/tracks`, `DELETE /playlists/{id}/tracks/{track_id}`, `PUT /playlists/{id}/tracks/order`) lock only the target `playlists` row (`SELECT ... FROM playlists WHERE id = :id FOR UPDATE`) **before** reading or mutating `playlist_tracks` (never acquiring a `users` lock after a `playlists` lock; if ever combined, strict lock order is `users` -> `playlists` -> `playlist_tracks`).
+  - Locking the parent `playlists` row as a single-row mutex eliminates circular deadlocks between concurrent reorders and concurrent add/remove operations.
+- **Isolation & Rollback:** Under PostgreSQL default `READ COMMITTED`, a concurrent writer blocked on `FOR UPDATE` wakes up after the first transaction commits and sees the newly committed `playlist_tracks` rows—returning `409 playlist_tracks_mismatch` if a concurrent add/remove invalidated the second client's `track_ids` snapshot. Any exception between Phase 1 and Phase 2 rolls back atomically, restoring pre-reorder positions with zero partial state.
+- **Add-track position assignment:** `POST /playlists/{id}/tracks` computes `next_pos = COALESCE(MAX(position), -1) + 1` (never `COUNT(*)`, which breaks after deletions leave sparse positions) under the `FOR UPDATE` lock and enforces `next_pos <= MAX_SAFE_PLAYLIST_POSITION` (`409 playlist_position_space_exhausted`).
 
 ---
 
 ## 6. Playback Events Policy & Trust Boundary
 
 ### 6.1 Trust Boundary & Security Rules
-1. **`played_ms`, `started_at`, `ended_at`, and `source` are untrusted client telemetry.** The server validates structural sanity and never treats `play_events` as authoritative proof of listening, billing, royalties, or compliance.
+1. **`played_ms`, `started_at`, and `source` are untrusted client telemetry.** The server validates structural sanity and never treats `play_events` as authoritative proof of listening, billing, royalties, or compliance. Server-generated `play_events.created_at` is the sole authoritative recording timestamp for recency and retention.
 2. **`user_id` is derived strictly from `get_current_user`** (authenticated opaque cookie session), never from client payload.
 3. **Anonymous playback preserved:** Anonymous visitors continue calling `POST /tracks/{track_id}/playback-url` (CSRF-exempt per ADR-003/ADR-010) and streaming audio uninterrupted. The frontend **only** calls `POST /playback/events` when `useAuthQuery()` has a resolved authenticated user (`user !== null`). Any unauthenticated call to `POST /playback/events` returns `401` (or `403` if missing CSRF).
 4. **Published tracks only:** Draft, archived, or missing `track_id` values return `404 track_not_found`.
 5. **Duration sanity bounds:** `0 <= played_ms <= track.duration_ms * 2` (since every published track satisfies `ck_tracks_published_complete` with `duration_ms > 0`). Values `< 0` or `> track.duration_ms * 2` fail with `422 validation_error`.
-6. **Rate limiting:** Add a 7th sliding-window limiter `playback_events` (`PLAYBACK_EVENTS_RATE_LIMIT = 30` per `60s` per `user_id`, falling back to IP) inside the bounded `RATE_LIMIT_MAX_TOTAL_BUCKETS = 20_000` budget (rebalancing weights across all 7 limiters so aggregate memory stays ~`16–20 MiB`).
+6. **Per-User Rate Limiting (`30 / 60s`):** Because `POST /playback/events` runs after `get_current_user`, the 7th sliding-window limiter (`playback_events`) is **strictly keyed by authenticated user ID** (`f"playback_events:user:{current_user.id}"`, no unreachable IP fallback) with default `PLAYBACK_EVENTS_RATE_LIMIT = 30` requests per `60s`.
+   - It participates in the bounded `RATE_LIMIT_MAX_TOTAL_BUCKETS = 20_000` aggregate ceiling across all 7 limiters (`login_ip`, `login_acct`, `register_ip`, `logout_ip`, `csrf_ip`, `playback_ip`, `playback_events`) without changing any existing M4 production limiter thresholds or windows.
+   - **Exceeded (`429 Too Many Requests`):** Returns `build_rate_limit_response(decision.retry_after_seconds)` (`code: "rate_limit_exceeded"`, `Retry-After` header >= 1).
+   - **Capacity Exhausted (`503 Service Unavailable`):** When unseen-key capacity is full after stale pruning (preserving all active buckets), fails closed with `503` (`code: "playback_service_busy"`, `Retry-After` header >= 1) via a parameterized busy response helper (leaving existing M4 `auth_service_busy` intact).
 
 ### 6.2 Meaningful-Play Threshold Policy
 - **Threshold formula (shared by frontend trigger and backend enforcement):**
@@ -351,30 +361,41 @@ PostgreSQL validates non-deferrable `UNIQUE (playlist_id, position)` constraints
   - Examples: 4-minute track (`240,000 ms`) -> `30,000 ms` (30s); 40s track (`40,000 ms`) -> `20,000 ms` (50%); 1.5s track (`1,500 ms`) -> `1,000 ms`; 0.8s track (`800 ms`) -> `800 ms`.
 - If `0 <= played_ms < threshold_ms`, the backend returns `200 OK` (`recorded: false, reason: "below_threshold", event: null`) without inserting a row.
 
-### 6.3 Idempotency & Retry Behavior
-- The frontend generates one UUID v4 `idempotency_key` per logical play session.
-- Retrying a failed network / `5xx` request reuses the **exact same `idempotency_key`**.
-- The backend executes `INSERT ... ON CONFLICT (user_id, idempotency_key) DO NOTHING`:
-  - First valid request inserts 1 row and returns `201 Created` (`recorded: true, reason: "recorded"`).
-  - Duplicate `(user_id, idempotency_key)` for the same `track_id` returns `200 OK` (`recorded: true, reason: "deduplicated"`) with the existing event—never creating duplicate rows under retries or concurrent requests.
-  - Reusing the same `idempotency_key` for a *different* `track_id` returns `409 Conflict` (`idempotency_key_conflict`).
-  - Uniqueness is scoped to `(user_id, idempotency_key)`, so User A and User B using identical keys remain completely isolated.
+### 6.3 Complete Idempotency & Retry Contract
+- Before dispatching `POST /playback/events`, the frontend freezes an **immutable canonical payload snapshot** `{ track_id, idempotency_key, played_ms, started_at, source }` (with `started_at` normalized to UTC). All bounded network/`5xx` retries reuse this exact frozen payload and `idempotency_key` (never recomputing `played_ms` or `started_at` across retries).
+- The backend executes `INSERT INTO play_events (...) VALUES (...) ON CONFLICT (user_id, idempotency_key) DO NOTHING RETURNING *`:
+  - **First valid request:** Inserts 1 row and returns `201 Created` (`recorded: true, reason: "recorded"`).
+  - **Conflict (`ON CONFLICT DO NOTHING` returns no row):** `SELECT` existing row `WHERE user_id = current_user.id AND idempotency_key = payload.idempotency_key` and compare **all canonical immutable fields**:
+    1. `existing.track_id == payload.track_id`
+    2. `existing.played_ms == payload.played_ms`
+    3. `existing.started_at.astimezone(UTC) == payload.started_at.astimezone(UTC)`
+    4. `existing.source == payload.source`
+  - **Identical canonical payload:** Returns `200 OK` (`recorded: true, reason: "deduplicated"`) with the existing event—concurrency-safe under parallel retries.
+  - **Any field mismatch** (`track_id`, `played_ms`, `started_at`, or `source` differs, including same-track mutations): Returns **`409 Conflict`** (`code: "idempotency_key_conflict"`, `"Idempotency key already used with a different play event payload"`).
+  - Uniqueness is scoped to `(user_id, idempotency_key)`, keeping User A and User B completely isolated.
 
-### 6.4 Measuring Elapsed Listening Time in `useAudioController.ts`
+### 6.4 Measuring Elapsed Listening Time & Identity Binding in `useAudioController.ts`
 Inspecting `frontend/src/features/player/useAudioController.ts` reveals why `audio.currentTime` must **not** be used as `played_ms`: seeking forward jumps `audio.currentTime` without actual listening, and `repeatMode === "one"` resets `audio.currentTime = 0` inside `handleEnded`.
-Instead, `useAudioController` maintains an imperative `playSessionRef` (never triggering 60fps Zustand/React re-renders):
+Instead, `useAudioController` maintains an imperative `playSessionRef` bound to the authenticated user identity (`userId: string | null`, sourced from `useAuthQuery()`):
 
-- **Fields:** `{ sessionKey, trackId, startedAtIso, accumulatedPlayMs, activeSegmentStartPerfMs, reported, inFlight }`.
+- **Fields:** `{ userId, sessionKey, trackId, startedAtIso, accumulatedPlayMs, activeSegmentStartPerfMs, frozenPayload, reported, inFlight }` plus a dedicated `telemetryAbortRef: AbortController | null` for in-flight play-event retries.
+- **Identity binding & account-switch / logout safety:**
+  - Whenever `authUser?.id ?? null` changes (e.g., User A logs out, session expires `401`, or User B logs in while a track remains loaded):
+    1. Immediately abort `telemetryAbortRef.current` so any pending/retrying User A telemetry request stops immediately.
+    2. Discard `playSessionRef` (`accumulatedPlayMs = 0`, `activeSegmentStartPerfMs = null`, `frozenPayload = null`, `reported = false`) and re-bind to the new `userId` (`authUser?.id ?? null`).
+    3. Never submit a pending User A event under User B's session and never transfer accumulated listening time across accounts (nor from an anonymous session). If `audio` is currently playing under the newly authenticated `userId`, start a fresh segment timer from `0 ms` with a new `sessionKey`.
+  - Before dispatching any telemetry request or retry attempt, verify `activeAuthUserId === snapshotUserId && snapshotUserId !== null`.
 - **Excluded intervals:**
-  - **Paused (`pause`):** Flushes `performance.now() - activeSegmentStartPerfMs` into `accumulatedPlayMs` and clears `activeSegmentStartPerfMs = null`. Resuming (`playing`) restarts the segment timer using the **same** `sessionKey`.
+  - **Paused (`pause`):** Flushes `performance.now() - activeSegmentStartPerfMs` into `accumulatedPlayMs` and clears `activeSegmentStartPerfMs = null`. Resuming (`playing`) restarts the segment timer using the **same** `sessionKey` (for the same `userId`).
   - **Buffering (`waiting`) & errors (`error`):** Flushes active segment and clears `activeSegmentStartPerfMs = null`.
   - **Seek jumps (`seeking` / `seeked`):** `seeking` flushes the pre-seek segment and clears `activeSegmentStartPerfMs = null`; `seeked`/`playing` restarts timing only if `!audio.paused`. Seek distances add `0 ms`.
-- **Track switch / queue advance / unmount:** Before loading a new track or on unmount, flushes `activeSegmentStartPerfMs`; if `!reported && accumulatedPlayMs >= thresholdMs` and user is authenticated, fires a single best-effort `POST /playback/events`, then resets `playSessionRef` for the next track.
+- **Track switch / queue advance / unmount:** Before loading a new track or on unmount, flushes `activeSegmentStartPerfMs`; if `!reported && userId !== null && accumulatedPlayMs >= thresholdMs`, freezes the immutable payload snapshot and fires a single best-effort `POST /playback/events`, then resets `playSessionRef`.
 - **Repeat mode (`repeatMode === "one"`):** In `handleEnded`, flushes and reports the completing play session first, then allocates a **brand-new** `sessionKey` (`crypto.randomUUID()`) and resets `accumulatedPlayMs = 0` for the new loop iteration.
-- **Single request per session:** Checked on throttled `handleTimeUpdate` (250ms) and on `handleEnded`/track switch/unmount—fires **at most once** when crossing threshold (never polling every second). Retries transient `5xx`/network failures up to 2 times with the **same** `sessionKey`, and swallows telemetry errors silently so audio playback is never interrupted.
+- **Single request per session:** Checked on throttled `handleTimeUpdate` (250ms) and on `handleEnded`/track switch/unmount—fires **at most once** when crossing threshold (never polling every second). Retries transient `5xx`/network failures up to 2 times using the **frozen immutable payload** and `telemetryAbortRef.signal`, and swallows telemetry errors silently so audio playback is never interrupted.
 
 ### 6.5 Recently Played Ordering, Collapsing & Retention
-- **`GET /api/v1/me/recently-played`:** Collapses repeated plays of the same track to its **latest occurrence** (`ROW_NUMBER() OVER (PARTITION BY pe.track_id ORDER BY pe.started_at DESC, pe.id DESC) = 1`), joined with `tracks` (`WHERE tracks.status = 'published'`), ordered by `started_at DESC, id DESC`, paginated (`page`, `page_size <= 50`). Meanwhile `play_events` preserves full raw rows for future Phase 2 recommendation signals.
+- **`GET /api/v1/me/recently-played`:** Collapses repeated plays of the same track to its **latest occurrence** using server-authoritative `created_at`:
+  `ROW_NUMBER() OVER (PARTITION BY pe.track_id ORDER BY pe.created_at DESC, pe.id DESC) = 1`, joined with `tracks` (`WHERE tracks.status = 'published'`), ordered by `created_at DESC, id DESC`, paginated (`page`, `page_size <= 50`). Returns `played_at = play_events.created_at`. Untrusted `started_at` is never used for ordering. Meanwhile `play_events` preserves full raw rows for future Phase 2 recommendation signals.
 - **Retention & DB growth (Risk R-10):** Addressed via (1) `POST /playback/events` per-user rate limit (`30/60s`), (2) single-event-per-play threshold gating, (3) `ix_play_events_created_at` index, and (4) a documented 90-day retention policy with an operator cleanup script (`scripts/cleanup_play_events.py`, analogous to `scripts/cleanup_sessions.py`) deleting rows older than `PLAY_EVENTS_RETENTION_DAYS=90` in bounded batches.
 
 ---
@@ -417,7 +438,9 @@ export const libraryQueryKeys = {
   - `DELETE /playlists/{id}` -> remove `playlistDetail(id)` + invalidate `["library", "playlists", "mine"]`.
   - `POST` / `DELETE` playlist track & `PUT /playlists/{id}/tracks/order` -> `setQueryData` (on `PUT /order`) / invalidate `playlistDetail(id)` and `["library", "playlists", "mine"]` (updates `track_count` and `updated_at`).
   - `POST /playback/events` (`recorded: true`) -> invalidate `["library", "recentlyPlayed"]`.
-  - **Auth boundary (`clearAuthState` in `shared/api/auth.ts`):** On logout or `401` expiry, remove `["library"]` queries immediately so no private playlists, likes, or history remain in memory across account switches.
+  - **Auth boundary & Cache Privacy (`clearAuthState` & `completeAuthSessionTransition` in `shared/api/auth.ts`):**
+    1. On logout or `401` expiry (`clearAuthState`): clear CSRF token, set `["auth", "me"]` to `null`, remove `["users", "me"]`, **remove all private user-specific library queries** (`likedIds`, `likedTracks`, `playlists.mine`, `recentlyPlayed`, plus any `playlists.detail` entry whose `visibility !== "public"`), and **reset** remaining cached `playlists.detail` queries (`queryClient.resetQueries({ queryKey: ["library", "playlists", "detail"] })`) so inactive public entries are cleared and active mounted public playlist views immediately refetch without ever flashing stale `is_owner: true` controls.
+    2. On login/register (`completeAuthSessionTransition`): whenever transitioning into a new authenticated identity (or if a prior user's cache existed), apply the same library cache purge + `playlists.detail` reset so User B can never read User A's cached private playlists, likes, or history, and public playlist ownership controls refresh immediately for User B.
 - **Accessible Reordering UI:** Provide keyboard-accessible **Move Up** and **Move Down** controls on each row in `PlaylistDetailPage` (disabled at boundaries and while `reorderMutation.isPending`) calling `PUT /playlists/{id}/tracks/order` directly. This avoids HTML5 drag-and-drop accessibility gaps and guarantees deterministic Playwright testing.
 
 ---
@@ -426,7 +449,7 @@ export const libraryQueryKeys = {
 
 - **CSRF & Origin Preservation:** Every unsafe M5 route (`PUT`/`DELETE /me/liked-tracks/*`, `POST`/`PATCH`/`DELETE /playlists*`, `POST /playback/events`) mounts `require_origin_and_referer` + `require_csrf` and integrates seamlessly with `client.ts`'s single-retry `403 csrf_invalid` recovery and `401` session-expiry redirect.
 - **Logging Redaction:** `SensitiveDataFilter` continues scrubbing cookies/CSRF tokens/auth headers; M5 routes log only UUIDs (`user_id`, `playlist_id`, `track_id`) and outcomes, never raw cookies or user emails.
-- **Single-Worker MVP Constraint (ADR-005):** The new `playback_events` rate limiter shares `RATE_LIMIT_MAX_TOTAL_BUCKETS=20000` in process memory (`--workers 1`).
-- **Resolved vs. Remaining Decisions:**
-  - *Resolved:* Migration numbering (`0004` M5 / `0005` M6); omit `playlists.cover_key` in M5; `404` non-disclosing response for private playlists vs `403` for non-owner public writes; collapsed latest-occurrence `/me/recently-played`; invalidation-based cache updates + accessible Move Up/Down reorder buttons; `GET /me/liked-tracks/ids` helper for `TrackRow` heart state.
+- **Single-Worker MVP Constraint (ADR-005):** The new per-user `playback_events` rate limiter shares `RATE_LIMIT_MAX_TOTAL_BUCKETS=20000` in process memory (`--workers 1`), leaving all M4 production rate-limit settings unchanged.
+- **Resolved Decisions & Tunable Defaults:**
+  - *Resolved:* Migration numbering (`0004` M5 / `0005` M6); omit `playlists.cover_key` in M5; omit `play_events.ended_at` in M5; server `play_events.created_at` as authoritative recency timestamp; complete canonical payload `409` idempotency contract; user-bound `playSessionRef` with abort & immutable snapshot retries; strict `clearAuthState`/`completeAuthSessionTransition` cache privacy; `users` `FOR UPDATE` quota check; strictly per-user `30/60s` event rate limit; concrete `409 playlist_position_space_exhausted` overflow guard; `404` non-disclosing response for private playlists vs `403` for non-owner public writes; collapsed latest-occurrence `/me/recently-played`; invalidation-based cache updates + accessible Move Up/Down reorder buttons; `GET /me/liked-tracks/ids` helper for `TrackRow` heart state.
   - *Open Parameter Tuning (recommended defaults provided):* `PLAY_EVENTS_RETENTION_DAYS=90`, `MAX_PLAYLISTS_PER_USER=100`, `MAX_PLAYLIST_TRACKS=500`, `PLAYBACK_EVENTS_RATE_LIMIT=30/60s`—configurable in `Settings` without schema changes.
