@@ -39,7 +39,7 @@ flowchart TB
   subgraph Browser["Browser (React 19 + TypeScript SPA)"]
     Pages["Routes\n• /library, /liked, /recently-played (ProtectedRoute)\n• /playlist/:playlistId (Public UUID or Owner)"]
     RQ["TanStack Query\n(libraryQueryKeys + authQueryKeys)"]
-    Player["PlayerBar + useAudioController\n• Single persistent <audio>\n• Active-segment stopwatch (performance.now())\n• User-bound playSessionRef + frozen payload retries"]
+    Player["PlayerBar + useAudioController\n• Single persistent <audio>\n• Active-segment stopwatch (performance.now())\n• Map<userId, Set<AbortController>> + frozen payload retries"]
     Client["shared/api/client.ts\n• credentials: include + in-memory X-CSRF-Token\n• skipCsrf: true ONLY on /tracks/{id}/playback-url"]
   end
 
@@ -236,6 +236,7 @@ Every state-changing (`POST`, `PUT`, `PATCH`, `DELETE`) M5 route enforces `requi
 | `GET /me/recently-played` | `get_current_user` | Safe (`GET`) | Scoped to `current_user.id`; collapsed latest per track | `200`, `401`, `422` |
 
 ### 4.2 Non-Disclosing Private Playlist Rule (`404` vs `403`)
+- **Viewer-Specific HTTP Caching (`Cache-Control: private, no-store`):** Because `GET /playlists/{playlist_id}` returns `is_owner: bool`, **every** `200 OK` playlist-detail response (both `public` and `private` playlists) sets `Cache-Control: private, no-store` and `Pragma: no-cache` so shared HTTP caches/CDNs can never reuse a viewer-specific representation across anonymous and authenticated callers. Likewise, user-scoped `GET /me/*` endpoints (`/me/liked-tracks`, `/me/liked-tracks/ids`, `/me/playlists`, `/me/recently-played`) set `Cache-Control: private, no-store`.
 - If `playlist` does not exist OR (`playlist.visibility == "private"` and caller is anonymous or `caller.id != playlist.owner_id`): return **`404 Not Found`** (`code: "playlist_not_found"`, `"Playlist not found"`). Returning `404` consistently prevents a non-owner from distinguishing a private playlist UUID from a nonexistent UUID.
 - If `playlist.visibility == "public"`: the resource's existence is intentionally public by UUID URL. Non-owners may `GET /playlists/{playlist_id}` (`200`, with `is_owner: false`), while any authenticated non-owner attempting `PATCH`, `DELETE`, `POST /tracks`, `DELETE /tracks/{id}`, or `PUT /tracks/order` receives **`403 Forbidden`** (`code: "playlist_forbidden"`, `"You do not have permission to modify this playlist"`). Unauthenticated callers on unsafe endpoints always fail first at `get_current_user` with `401 unauthenticated` (after `Origin` + `CSRF`).
 
@@ -374,24 +375,33 @@ PostgreSQL validates non-deferrable `UNIQUE (playlist_id, position)` constraints
   - **Any field mismatch** (`track_id`, `played_ms`, `started_at`, or `source` differs, including same-track mutations): Returns **`409 Conflict`** (`code: "idempotency_key_conflict"`, `"Idempotency key already used with a different play event payload"`).
   - Uniqueness is scoped to `(user_id, idempotency_key)`, keeping User A and User B completely isolated.
 
-### 6.4 Measuring Elapsed Listening Time & Identity Binding in `useAudioController.ts`
-Inspecting `frontend/src/features/player/useAudioController.ts` reveals why `audio.currentTime` must **not** be used as `played_ms`: seeking forward jumps `audio.currentTime` without actual listening, and `repeatMode === "one"` resets `audio.currentTime = 0` inside `handleEnded`.
-Instead, `useAudioController` maintains an imperative `playSessionRef` bound to the authenticated user identity (`userId: string | null`, sourced from `useAuthQuery()`):
+### 6.4 Measuring Elapsed Listening Time, Concurrent Request Cancellation & Retry Policy in `useAudioController.ts`
+Inspecting `frontend/src/features/player/useAudioController.ts` and `frontend/src/shared/api/client.ts` confirms `apiPost(path, body, { signal })` already forwards `AbortSignal` to `fetch` and `ApiClientError.retryAfterSeconds` already parses `Retry-After` on `429`/`503` responses (requiring zero changes to `client.ts`). Because `audio.currentTime` jumps on seeks and resets on `repeatMode === "one"`, `useAudioController` uses an imperative `playSessionRef` bound to `userId: string | null` (from `useAuthQuery()`):
 
-- **Fields:** `{ userId, sessionKey, trackId, startedAtIso, accumulatedPlayMs, activeSegmentStartPerfMs, frozenPayload, reported, inFlight }` plus a dedicated `telemetryAbortRef: AbortController | null` for in-flight play-event retries.
-- **Identity binding & account-switch / logout safety:**
-  - Whenever `authUser?.id ?? null` changes (e.g., User A logs out, session expires `401`, or User B logs in while a track remains loaded):
-    1. Immediately abort `telemetryAbortRef.current` so any pending/retrying User A telemetry request stops immediately.
-    2. Discard `playSessionRef` (`accumulatedPlayMs = 0`, `activeSegmentStartPerfMs = null`, `frozenPayload = null`, `reported = false`) and re-bind to the new `userId` (`authUser?.id ?? null`).
-    3. Never submit a pending User A event under User B's session and never transfer accumulated listening time across accounts (nor from an anonymous session). If `audio` is currently playing under the newly authenticated `userId`, start a fresh segment timer from `0 ms` with a new `sessionKey`.
-  - Before dispatching any telemetry request or retry attempt, verify `activeAuthUserId === snapshotUserId && snapshotUserId !== null`.
-- **Excluded intervals:**
-  - **Paused (`pause`):** Flushes `performance.now() - activeSegmentStartPerfMs` into `accumulatedPlayMs` and clears `activeSegmentStartPerfMs = null`. Resuming (`playing`) restarts the segment timer using the **same** `sessionKey` (for the same `userId`).
-  - **Buffering (`waiting`) & errors (`error`):** Flushes active segment and clears `activeSegmentStartPerfMs = null`.
-  - **Seek jumps (`seeking` / `seeked`):** `seeking` flushes the pre-seek segment and clears `activeSegmentStartPerfMs = null`; `seeked`/`playing` restarts timing only if `!audio.paused`. Seek distances add `0 ms`.
-- **Track switch / queue advance / unmount:** Before loading a new track or on unmount, flushes `activeSegmentStartPerfMs`; if `!reported && userId !== null && accumulatedPlayMs >= thresholdMs`, freezes the immutable payload snapshot and fires a single best-effort `POST /playback/events`, then resets `playSessionRef`.
-- **Repeat mode (`repeatMode === "one"`):** In `handleEnded`, flushes and reports the completing play session first, then allocates a **brand-new** `sessionKey` (`crypto.randomUUID()`) and resets `accumulatedPlayMs = 0` for the new loop iteration.
-- **Single request per session:** Checked on throttled `handleTimeUpdate` (250ms) and on `handleEnded`/track switch/unmount—fires **at most once** when crossing threshold (never polling every second). Retries transient `5xx`/network failures up to 2 times using the **frozen immutable payload** and `telemetryAbortRef.signal`, and swallows telemetry errors silently so audio playback is never interrupted.
+- **Session & Controller Tracking:**
+  - `playSessionRef`: `{ userId, sessionKey, trackId, startedAtIso, accumulatedPlayMs, activeSegmentStartPerfMs, reported }`
+  - `activeAuthUserIdRef`: synchronous ref mirroring `authUser?.id ?? null`.
+  - `telemetryControllersRef`: `Map<string, Set<AbortController>>` mapping each authenticated `userId` to all outstanding play-event `AbortController` instances (supporting multiple concurrent sequential play sessions whose requests/retries overlap).
+- **Per-Request Lifecycle & Same-User Track Switching:**
+  1. When a play session becomes eligible (`userId !== null && accumulatedPlayMs >= thresholdMs`), freeze an immutable payload snapshot `{ track_id, idempotency_key, played_ms, started_at, source }` bound to `snapshotUserId = userId`.
+  2. Before initial dispatch AND before every retry attempt, verify `activeAuthUserIdRef.current === snapshotUserId && !controller.signal.aborted`.
+  3. Create a dedicated `AbortController` per request/retry lifecycle, register it in `telemetryControllersRef.current.get(snapshotUserId)` (creating the `Set` if needed), and pass `controller.signal` to `recordPlayEvent(frozenPayload, controller.signal)`.
+  4. In `finally`, remove that `controller` from the `Set` (and delete the `Map` entry if the `Set` becomes empty).
+  5. When switching from Track A to Track B under the **same** `userId`, Track A's pending/retrying `AbortController` is **preserved** so Track A completes independently while Track B starts a fresh `playSessionRef` (and registers its own `AbortController` once eligible).
+- **Identity Change / Logout Safety:**
+  - Whenever `authUser?.id ?? null` changes (logout, `401` expiry, or User A → User B transition while a track stays loaded):
+    1. Immediately iterate over `telemetryControllersRef.current.get(prevUserId)` (if `prevUserId !== null`), call `.abort()` on **every** outstanding `AbortController` for `prevUserId`, and remove `prevUserId` from the `Map` (also canceling any abort-aware retry backoff sleeps).
+    2. Discard `playSessionRef` (`accumulatedPlayMs = 0`, `activeSegmentStartPerfMs = null`, `reported = false`) and re-bind to `nextUserId`.
+    3. Never submit User A's event under User B's identity and never transfer accumulated listening time across accounts (or from anonymous playback). If `audio` is actively playing for a newly authenticated `userId`, start a fresh segment timer from `0 ms` with a new `sessionKey`.
+- **Telemetry Retry Policy:**
+  - Reuses the **exact same frozen immutable payload snapshot and `idempotency_key`** across attempts (bounded to at most 2 retries after the initial attempt; 3 attempts total).
+  - **Retryable failures:** Transient network errors and eligible `5xx` responses (`500`, `502`, `503`, `504`). On `503 playback_service_busy`, respect `err.retryAfterSeconds` (clamped to a bounded wait, e.g. `min(retryAfterSeconds * 1000, 10_000)`, aborting immediately if `controller.signal` fires; if `retryAfterSeconds > 10`, stop retrying rather than holding timers open).
+  - **Non-retryable failures:** Never automatically retry permanent/client errors (`400`, `401`, `403`, `404`, `409`, `422`, or `429`). *(Note: `client.ts`'s existing single `403 csrf_invalid` refresh retry still runs inside `apiPost` transparently.)*
+  - Always swallow telemetry errors silently so `<audio>` playback is never interrupted.
+- **Excluded intervals & Triggers:**
+  - `pause`, `waiting`, `seeking`, and `error` flush `performance.now() - activeSegmentStartPerfMs` into `accumulatedPlayMs` and clear `activeSegmentStartPerfMs = null` (`seek` jumps add `0 ms`; `playing` resumes the same `sessionKey` for the same `userId`).
+  - `handleEnded` under `repeatMode === "one"` flushes/dispatches the completing play session first, then allocates a fresh `sessionKey` (`crypto.randomUUID()`) from `0 ms` for the next loop.
+  - Checked on throttled `handleTimeUpdate` (`250ms`), `handleEnded`, track switch, and unmount—firing at most once per logical play session. On unmount, abort any active retry timers/controllers cleanly.
 
 ### 6.5 Recently Played Ordering, Collapsing & Retention
 - **`GET /api/v1/me/recently-played`:** Collapses repeated plays of the same track to its **latest occurrence** using server-authoritative `created_at`:
@@ -451,5 +461,5 @@ export const libraryQueryKeys = {
 - **Logging Redaction:** `SensitiveDataFilter` continues scrubbing cookies/CSRF tokens/auth headers; M5 routes log only UUIDs (`user_id`, `playlist_id`, `track_id`) and outcomes, never raw cookies or user emails.
 - **Single-Worker MVP Constraint (ADR-005):** The new per-user `playback_events` rate limiter shares `RATE_LIMIT_MAX_TOTAL_BUCKETS=20000` in process memory (`--workers 1`), leaving all M4 production rate-limit settings unchanged.
 - **Resolved Decisions & Tunable Defaults:**
-  - *Resolved:* Migration numbering (`0004` M5 / `0005` M6); omit `playlists.cover_key` in M5; omit `play_events.ended_at` in M5; server `play_events.created_at` as authoritative recency timestamp; complete canonical payload `409` idempotency contract; user-bound `playSessionRef` with abort & immutable snapshot retries; strict `clearAuthState`/`completeAuthSessionTransition` cache privacy; `users` `FOR UPDATE` quota check; strictly per-user `30/60s` event rate limit; concrete `409 playlist_position_space_exhausted` overflow guard; `404` non-disclosing response for private playlists vs `403` for non-owner public writes; collapsed latest-occurrence `/me/recently-played`; invalidation-based cache updates + accessible Move Up/Down reorder buttons; `GET /me/liked-tracks/ids` helper for `TrackRow` heart state.
+  - *Resolved:* Migration numbering (`0004` M5 / `0005` M6); omit `playlists.cover_key` in M5; omit `play_events.ended_at` in M5; server `play_events.created_at` as authoritative recency timestamp; complete canonical payload `409` idempotency contract; `Map<userId, Set<AbortController>>` telemetry cancellation + bounded `5xx`/network retry policy (`Retry-After` on `503`, no retry on permanent `4xx`); `Cache-Control: private, no-store` on all `GET /playlists/{id}` and `GET /me/*` responses; strict `clearAuthState`/`completeAuthSessionTransition` cache privacy; `users` `FOR UPDATE` quota check; strictly per-user `30/60s` event rate limit; concrete `409 playlist_position_space_exhausted` overflow guard; `404` non-disclosing response for private playlists vs `403` for non-owner public writes; collapsed latest-occurrence `/me/recently-played`; invalidation-based cache updates + accessible Move Up/Down reorder buttons; `GET /me/liked-tracks/ids` helper for `TrackRow` heart state.
   - *Open Parameter Tuning (recommended defaults provided):* `PLAY_EVENTS_RETENTION_DAYS=90`, `MAX_PLAYLISTS_PER_USER=100`, `MAX_PLAYLIST_TRACKS=500`, `PLAYBACK_EVENTS_RATE_LIMIT=30/60s`—configurable in `Settings` without schema changes.

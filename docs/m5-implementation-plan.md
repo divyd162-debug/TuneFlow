@@ -124,7 +124,7 @@ Execute strictly one stage at a time. Each stage ends with passing checks, clean
      - `list_liked_tracks`: join `Track` (`Track.status == "published"`) with `selectinload` for `album`, `artist_credits`, `track_genres`, ordered by `LikedTrack.created_at.desc(), LikedTrack.track_id.asc()`, returning `(rows, total)`.
      - `list_liked_track_ids`: `SELECT liked_tracks.track_id FROM liked_tracks JOIN tracks ON ... WHERE user_id = :uid AND tracks.status = 'published'`.
   3. Implement `LibraryService`: validate track is published via `CatalogRepository.get_published_track(track_id)` on `PUT` (`404 track_not_found` otherwise); map rows with `map_track_summary`.
-  4. Implement `router.py` with `get_current_user` on `GET`s and `require_origin_and_referer` + `require_csrf` + `get_current_user` on `PUT`/`DELETE`. Declare `/me/liked-tracks/ids` before `/me/liked-tracks/{track_id}`.
+  4. Implement `router.py` with `get_current_user` (setting `Cache-Control: private, no-store`) on `GET`s and `require_origin_and_referer` + `require_csrf` + `get_current_user` on `PUT`/`DELETE`. Declare `/me/liked-tracks/ids` before `/me/liked-tracks/{track_id}`.
   5. Mount `library_router` in `api/v1/router.py` and write API/concurrency tests.
 - **Tests Required (`test_library_likes.py`):**
   - Unauthenticated `GET`/`PUT`/`DELETE` -> `401`.
@@ -165,14 +165,14 @@ Execute strictly one stage at a time. Each stage ends with passing checks, clean
      - **Consistent lock ordering:** `POST /playlists` locks `users` (`FOR UPDATE`); all playlist write paths (`PATCH`, `DELETE`, `POST /tracks`, `DELETE /tracks/{tid}`, `PUT /tracks/order`) lock only the target `playlists` row (`SELECT ... FROM playlists WHERE id = :id FOR UPDATE`) before touching `playlist_tracks` (never locking `users` after `playlists`).
      - **Add track (`POST /playlists/{id}/tracks`):** Verify `Track.status == "published"` (`404`), check `count < max_playlist_tracks` (`409`), compute `next_pos = COALESCE(MAX(position), -1) + 1`, verify `next_pos <= 1_073_741_823` (`(INT4_MAX - 1) // 2`; else raise `409 playlist_position_space_exhausted`), insert, and catch `IntegrityError` (`23505` duplicate `(playlist_id, track_id)`) -> `409 playlist_track_exists`.
      - **Reorder (`PUT /playlists/{id}/tracks/order`):** Exact-set validation against published tracks (`409 playlist_tracks_mismatch` on missing/extra), empty shortcut, concrete `INT4` overflow check (`max_pos > 1_073_741_823` -> `409 playlist_position_space_exhausted` before any position update), Phase 1 positive-offset `position + offset`, Phase 2 `CASE` update `0..N-1` (preserving any hidden archived rows at `K..N-1`), bump `playlists.updated_at`, commit.
-  4. Implement `router.py`: `GET /playlists/{id}` uses `get_optional_auth_context` (setting `Cache-Control: no-store` for private playlists); all other routes require `get_current_user` (and `require_origin_and_referer` + `require_csrf` on unsafe methods).
-  5. Write API, authorization, constraint-preservation, overflow boundary, and concurrency tests.
+  4. Implement `router.py`: `GET /playlists/{id}` uses `get_optional_auth_context` and sets `Cache-Control: private, no-store` + `Pragma: no-cache` on **every** `200` response (both `public` and `private` playlists, because `is_owner` is viewer-dependent); `GET /me/playlists` also sets `Cache-Control: private, no-store`; all other routes require `get_current_user` (and `require_origin_and_referer` + `require_csrf` on unsafe methods).
+  5. Write API, authorization, response-header, constraint-preservation, overflow boundary, and concurrency tests.
 - **Tests Required:**
   - `test_playlists.py`:
     - Create playlist (`201`), blank name rejected (`422`), `owner_id` derived from session, `max_playlists_per_user` enforced (`409`).
-    - `GET /me/playlists` pagination and owner isolation.
-    - Private playlist: owner `GET`/`PATCH`/`DELETE` succeed; anonymous `GET` -> `404`; User B `GET`/`PATCH`/`DELETE`/`POST tracks`/`PUT order` -> `404` (non-disclosing).
-    - Public playlist: anonymous and User B `GET` -> `200` (`is_owner: false`); User B `PATCH`/`DELETE`/`POST tracks`/`DELETE tracks`/`PUT order` -> `403 playlist_forbidden`; anonymous write -> `401` (with CSRF) / `403` (missing CSRF).
+    - `GET /me/playlists` pagination, owner isolation, and `Cache-Control: private, no-store`.
+    - Private playlist: owner `GET` -> `200` with `Cache-Control: private, no-store`; owner `PATCH`/`DELETE` succeed; anonymous `GET` -> `404`; User B `GET`/`PATCH`/`DELETE`/`POST tracks`/`PUT order` -> `404` (non-disclosing).
+    - Public playlist: anonymous (`is_owner: false`), owner (`is_owner: true`), and User B (`is_owner: false`) `GET` -> `200` all returning `Cache-Control: private, no-store` and `Pragma: no-cache`; User B `PATCH`/`DELETE`/`POST tracks`/`DELETE tracks`/`PUT order` -> `403 playlist_forbidden`; anonymous write -> `401` (with CSRF) / `403` (missing CSRF).
     - Add/remove tracks: duplicate track rejected (`409`), draft/archived track rejected (`404`), `max_playlist_tracks` enforced (`409`), idempotent remove (`204`, including archived track), adding after delete uses `MAX(position)+1` without collision.
     - Reorder: valid permutation (`0..N-1`), empty playlist `[]`, rejection on duplicate IDs (`422`), missing IDs (`409`), extra/unknown IDs (`409`), hidden archived track preserved at trailing position while visible tracks reorder cleanly.
     - Overflow boundary tests: reorder succeeds at `max_pos = 1_073_741_823` and rejects with `409 playlist_position_space_exhausted` at `max_pos = 1_073_741_824` (leaving positions unchanged); append rejects with `409 playlist_position_space_exhausted` when `max_pos >= 1_073_741_823`.
@@ -206,7 +206,7 @@ Execute strictly one stage at a time. Each stage ends with passing checks, clean
      - `insert_play_event_idempotent`: `pg_insert(PlayEvent).values(...).on_conflict_do_nothing(index_elements=["user_id", "idempotency_key"]).returning(...)`; if none returned, select existing `(user_id, idempotency_key)`.
      - `list_recently_played`: window query `ROW_NUMBER() OVER (PARTITION BY pe.track_id ORDER BY pe.created_at DESC, pe.id DESC)` joined with `Track` (`Track.status == "published"`), ordered by `created_at DESC, id DESC`, paginated with total distinct published track count (`played_at = pe.created_at`).
   3. Implement `PlaybackService` threshold, duration sanity bounds (`played_ms <= track.duration_ms * 2`), and complete canonical idempotency verification (`track_id`, `played_ms`, UTC `started_at`, and `source` must all match existing row for `200 deduplicated`, else `409 idempotency_key_conflict`), plus `CatalogRepository` track hydration (`selectinload`).
-  4. Wire `POST /playback/events` (`require_origin_and_referer` -> `require_csrf` -> `get_current_user` -> `require_playback_events_user_rate_limit`) and `GET /me/recently-played` (`get_current_user`).
+  4. Wire `POST /playback/events` (`require_origin_and_referer` -> `require_csrf` -> `get_current_user` -> `require_playback_events_user_rate_limit`) and `GET /me/recently-played` (`get_current_user`, setting `Cache-Control: private, no-store`).
   5. Implement `scripts/cleanup_play_events.py` and write comprehensive API/security tests.
 - **Tests Required (`test_playback_events.py`):**
   - Valid threshold-crossing event -> `201` (`recorded: true`), persisted in DB under session `user_id` (client `user_id` or `ended_at` rejected by `extra="forbid"`).
@@ -237,9 +237,9 @@ Execute strictly one stage at a time. Each stage ends with passing checks, clean
 - **Dependencies:** M5.2, M5.3, M5.4 backend APIs; M4 frontend auth (`client.ts`, `auth.ts`, `ProtectedRoute.tsx`).
 - **Files / Modules Affected:**
   - Create `frontend/src/shared/api/library.ts` (`libraryQueryKeys`, typed API functions & TanStack Query hooks for likes, playlists, and recently played)
-  - Update `frontend/src/shared/api/playback.ts` (add `recordPlayEvent`, `computePlayThresholdMs` — keeping `requestPlaybackUrl` with `skipCsrf: true` unchanged)
+  - Update `frontend/src/shared/api/playback.ts` (add `recordPlayEvent(payload, signal)` forwarding `AbortSignal` to `apiPost` in `client.ts`—requiring zero changes to `client.ts`—and `computePlayThresholdMs`, keeping `requestPlaybackUrl` with `skipCsrf: true` unchanged)
   - Update `frontend/src/shared/api/auth.ts` (`clearAuthState` and `completeAuthSessionTransition` purge user-specific `["library"]` queries—`likedIds`, `likedTracks`, `playlists.mine`, `recentlyPlayed`, non-public `playlists.detail`—and `resetQueries` on `["library", "playlists", "detail"]` so public playlist `is_owner` controls refresh cleanly on logout/`401`/identity change)
-  - Update `frontend/src/features/player/useAudioController.ts` (add user-bound `playSessionRef` with `userId` and `performance.now()` stopwatch excluding paused/buffering/seeking intervals, `telemetryAbortRef` aborting retries on logout/user switch without transferring accumulated ms, frozen immutable payload snapshots on retries, `sessionKey` rotation on `repeatMode === "one"` loop, and flush on track switch/ended/unmount)
+  - Update `frontend/src/features/player/useAudioController.ts` (add user-bound `playSessionRef` with `userId` and `performance.now()` stopwatch excluding paused/buffering/seeking intervals, `Map<userId, Set<AbortController>>` tracking per-request controllers and deleting in `finally`, aborting all controllers for `prevUserId` on logout/`401`/account switch while preserving independent pending requests across same-user track switches, frozen immutable payload snapshots, bounded `5xx`/network retries respecting `Retry-After` on `503` and never retrying `400`/`401`/`403`/`404`/`409`/`422`/`429`, `sessionKey` rotation on `repeatMode === "one"` loop, and flush on track switch/ended/unmount)
   - Create `frontend/src/features/library/LikeTrackButton.tsx` & `AddToPlaylistMenu.tsx` (or modal/popover)
   - Create `frontend/src/features/library/LibraryPage.tsx` (owned playlists list, create playlist form, quick links to `/liked` and `/recently-played`)
   - Create `frontend/src/features/library/LikedTracksPage.tsx` (paginated liked tracks with Play & Unlike)
@@ -263,11 +263,19 @@ Execute strictly one stage at a time. Each stage ends with passing checks, clean
   - **Cache privacy & ownership refresh:**
     - Owner viewing a private playlist -> logout (`clearAuthState`) -> verify previous private playlist contents are purged from cache and never rendered.
     - User A viewing private playlist, likes, owned playlists, and history -> logout (or session switch) -> User B logs in -> verify User A's private playlist contents and library data never appear from cache.
-    - Public playlist ownership controls (`is_owner` edit/delete/reorder UI) refresh immediately on logout and on User A -> User B login.
+    - Public playlist ownership controls (`is_owner` edit/delete/reorder UI) refresh immediately on logout and on User A -> User B login (account-switch cache test).
   - `useAudioController` play-event reporting:
     - Excludes paused time and seek jumps; rotates `idempotency_key` on `repeatMode === "one"`.
     - Freezes immutable payload snapshot (`track_id`, `idempotency_key`, `played_ms`, `started_at`, `source`) and sends exact same payload across retries.
-    - **Identity binding:** User A plays a track (accumulating time / pending retry) -> User A logs out -> User B logs in while track remains loaded -> verify User A's telemetry retries stop immediately, User A's pending event is never submitted under User B, and User A's accumulated ms does not carry over to User B.
+    - **Retry policy:** Retries transient network errors and `5xx` (respecting `Retry-After` on `503 playback_service_busy`, aborting sleep on `signal`); never automatically retries `400`, `401`, `403`, `404`, `409`, `422`, or `429`.
+    - **Multi-request cancellation & identity binding:**
+      1. Track A event retry remains pending under User A.
+      2. User A switches to Track B, creating another pending event.
+      3. Both `AbortController`s are registered under User A in `Map<userId, Set<AbortController>>` (same-user track switch does not cancel Track A).
+      4. User A logs out.
+      5. Both User A requests are aborted and cleaned up.
+      6. User B logs in while Track B remains loaded.
+      7. Neither User A event is submitted under User B, and User A's accumulated ms does not carry over to User B.
     - Skips reporting when anonymous and never interrupts audio on API error.
   - Existing M1–M4 Vitest regression (`playerStore.test.ts`, `PlayerBar.test.tsx`, `CatalogPages.test.tsx`, `AuthPages.test.tsx`, `client.test.ts`).
 - **Acceptance Criteria:**
@@ -316,6 +324,6 @@ Execute strictly one stage at a time. Each stage ends with passing checks, clean
 |---|---|---|
 | **Backend Lint & Types** | `ruff check .`, `ruff format --check .`, `mypy app` | Strict typing & formatting across new `models/`, `modules/{library,playlists,playback}/`, `scripts/cleanup_play_events.py` |
 | **Migrations & DB** | `alembic upgrade head && alembic check`, `test_migrations.py`, `test_m5_schema_constraints.py` | `base -> 0004 -> base -> 0004`, constraint `IntegrityError`s, FKs, `alembic check` clean |
-| **Backend API & Security** | `pytest` (`test_library_likes.py`, `test_playlists.py`, `test_playlist_reorder_concurrency.py`, `test_playback_events.py`, + M0–M4 regression) | Idempotency (full canonical `409` conflict checks), concurrency (`users` quota `FOR UPDATE` + playlist `FOR UPDATE`), `409 playlist_position_space_exhausted` boundary, positive-offset invariants & rollback, private `404` vs public `403`, CSRF/Origin, untrusted `played_ms` bounds, per-user `429`/`503` rate limits, M2 `/playback-url` regression |
-| **Frontend Static & Unit** | `npm run typecheck`, `npm run lint`, `npm test`, `npm run build` | Likes, library/playlist/history states, reorder UI, cache invalidation, `clearAuthState` cache privacy & public `is_owner` refresh, `useAudioController` user-bound stopwatch/seek/repeat/frozen-snapshot retry & User A -> logout -> User B isolation |
+| **Backend API & Security** | `pytest` (`test_library_likes.py`, `test_playlists.py`, `test_playlist_reorder_concurrency.py`, `test_playback_events.py`, + M0–M4 regression) | Idempotency (full canonical `409` conflict checks), concurrency (`users` quota `FOR UPDATE` + playlist `FOR UPDATE`), `409 playlist_position_space_exhausted` boundary, positive-offset invariants & rollback, private `404` vs public `403`, `Cache-Control: private, no-store` on playlist/library responses, CSRF/Origin, untrusted `played_ms` bounds, per-user `429`/`503` rate limits, M2 `/playback-url` regression |
+| **Frontend Static & Unit** | `npm run typecheck`, `npm run lint`, `npm test`, `npm run build` | Likes, library/playlist/history states, reorder UI, cache invalidation, `clearAuthState` cache privacy & account-switch public `is_owner` refresh, `useAudioController` `Map<userId, Set<AbortController>>` multi-request cancellation, `5xx`/`Retry-After` vs permanent `4xx` retry policy & User A -> logout -> User B isolation |
 | **Browser E2E** | `npx playwright test` (`e2e` & `e2e-subdomain`) | Full persistence across reload, anonymous public UUID playlist, cross-user isolation, recently played, uninterrupted SPA audio |
