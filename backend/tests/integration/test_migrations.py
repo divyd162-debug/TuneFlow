@@ -20,12 +20,105 @@ EXPECTED_TABLES = {
     "track_artists",
     "genres",
     "track_genres",
+    "playlists",
+    "playlist_tracks",
+    "liked_tracks",
+    "play_events",
+}
+M5_TABLES = {
+    "playlists",
+    "playlist_tracks",
+    "liked_tracks",
+    "play_events",
 }
 EXPECTED_SEARCH_INDEXES: dict[str, set[str]] = {
     "artists": {"ix_artists_search_vector", "ix_artists_name_lower_prefix"},
     "albums": {"ix_albums_search_vector", "ix_albums_title_lower_prefix"},
     "tracks": {"ix_tracks_search_vector", "ix_tracks_title_lower_prefix"},
 }
+EXPECTED_M5_INDEXES: dict[str, set[str]] = {
+    "playlists": {"ix_playlists_owner_id_updated_at"},
+    "playlist_tracks": {"ix_playlist_tracks_track_id"},
+    "liked_tracks": {"ix_liked_tracks_user_id_created_at", "ix_liked_tracks_track_id"},
+    "play_events": {
+        "ix_play_events_user_id_created_at",
+        "ix_play_events_user_id_track_id_created_at",
+        "ix_play_events_created_at",
+    },
+}
+EXPECTED_M5_CHECK_CONSTRAINTS: dict[str, set[str]] = {
+    "playlists": {"ck_playlists_name_nonempty", "ck_playlists_visibility_valid"},
+    "playlist_tracks": {"ck_playlist_tracks_position_non_negative"},
+    "play_events": {
+        "ck_play_events_idempotency_key_nonempty",
+        "ck_play_events_played_ms_non_negative",
+    },
+}
+EXPECTED_M5_UNIQUE_CONSTRAINTS: dict[str, set[str]] = {
+    "playlist_tracks": {"uq_playlist_tracks_playlist_id_position"},
+    "play_events": {"uq_play_events_user_id_idempotency_key"},
+}
+EXPECTED_M5_PRIMARY_KEYS: dict[str, list[str]] = {
+    "playlists": ["id"],
+    "playlist_tracks": ["playlist_id", "track_id"],
+    "liked_tracks": ["user_id", "track_id"],
+    "play_events": ["id"],
+}
+EXPECTED_M5_FOREIGN_KEYS: dict[str, set[tuple[tuple[str, ...], str, str | None]]] = {
+    "playlists": {(("owner_id",), "users", "CASCADE")},
+    "playlist_tracks": {
+        (("playlist_id",), "playlists", "CASCADE"),
+        (("track_id",), "tracks", "CASCADE"),
+        (("added_by",), "users", "SET NULL"),
+    },
+    "liked_tracks": {
+        (("user_id",), "users", "CASCADE"),
+        (("track_id",), "tracks", "CASCADE"),
+    },
+    "play_events": {
+        (("user_id",), "users", "CASCADE"),
+        (("track_id",), "tracks", "CASCADE"),
+    },
+}
+
+
+def _assert_m5_schema(inspector: object) -> None:
+    from sqlalchemy.engine.reflection import Inspector
+
+    assert isinstance(inspector, Inspector)
+
+    for table_name, expected_indexes in EXPECTED_M5_INDEXES.items():
+        index_names = {idx["name"] for idx in inspector.get_indexes(table_name)}
+        assert expected_indexes.issubset(index_names)
+
+    for table_name, expected_checks in EXPECTED_M5_CHECK_CONSTRAINTS.items():
+        check_names = {ck["name"] for ck in inspector.get_check_constraints(table_name)}
+        assert expected_checks.issubset(check_names)
+
+    for table_name, expected_uniques in EXPECTED_M5_UNIQUE_CONSTRAINTS.items():
+        unique_names = {uq["name"] for uq in inspector.get_unique_constraints(table_name)}
+        assert expected_uniques.issubset(unique_names)
+
+    for table_name, expected_pk in EXPECTED_M5_PRIMARY_KEYS.items():
+        pk_constraint = inspector.get_pk_constraint(table_name)
+        assert pk_constraint["constrained_columns"] == expected_pk
+
+    for table_name, expected_fks in EXPECTED_M5_FOREIGN_KEYS.items():
+        actual_fks = {
+            (
+                tuple(fk["constrained_columns"]),
+                fk["referred_table"],
+                fk.get("options", {}).get("ondelete"),
+            )
+            for fk in inspector.get_foreign_keys(table_name)
+        }
+        assert actual_fks == expected_fks
+
+    playlist_cols = {col["name"] for col in inspector.get_columns("playlists")}
+    assert "cover_key" not in playlist_cols
+
+    play_event_cols = {col["name"] for col in inspector.get_columns("play_events")}
+    assert "ended_at" not in play_event_cols
 
 
 def test_alembic_upgrade_and_downgrade_from_empty_db(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -45,7 +138,10 @@ def test_alembic_upgrade_and_downgrade_from_empty_db(monkeypatch: pytest.MonkeyP
     alembic_cfg.set_main_option("script_location", str(BACKEND_ROOT / "alembic"))
 
     try:
-        command.upgrade(alembic_cfg, "head")
+        # Exercise full linear chain: base -> 0001 -> 0002 -> 0003 -> 0004
+        for rev in ("0001", "0002", "0003", "0004"):
+            command.upgrade(alembic_cfg, rev)
+
         inspector = inspect(sync_engine)
         tables_after_upgrade = set(inspector.get_table_names())
         assert EXPECTED_TABLES.issubset(tables_after_upgrade)
@@ -59,17 +155,27 @@ def test_alembic_upgrade_and_downgrade_from_empty_db(monkeypatch: pytest.MonkeyP
             gin_idx = indexes[f"ix_{table_name}_search_vector"]
             assert gin_idx.get("dialect_options", {}).get("postgresql_using") == "gin"
 
+        _assert_m5_schema(inspector)
+
+        # Verify clean step downgrade 0004 -> 0003 and re-upgrade to 0004
+        command.downgrade(alembic_cfg, "0003")
+        tables_at_0003 = set(inspect(sync_engine).get_table_names())
+        assert M5_TABLES.isdisjoint(tables_at_0003)
+        command.upgrade(alembic_cfg, "0004")
+        _assert_m5_schema(inspect(sync_engine))
+
         command.downgrade(alembic_cfg, "base")
         tables_after_downgrade = set(inspect(sync_engine).get_table_names())
         assert EXPECTED_TABLES.isdisjoint(tables_after_downgrade)
 
-        command.upgrade(alembic_cfg, "head")
+        command.upgrade(alembic_cfg, "0004")
         inspector_reup = inspect(sync_engine)
         tables_reupgraded = set(inspector_reup.get_table_names())
         assert EXPECTED_TABLES.issubset(tables_reupgraded)
         for table_name, expected_indexes in EXPECTED_SEARCH_INDEXES.items():
             index_names = {idx["name"] for idx in inspector_reup.get_indexes(table_name)}
             assert expected_indexes.issubset(index_names)
+        _assert_m5_schema(inspector_reup)
     finally:
         sync_engine.dispose()
         get_settings.cache_clear()
