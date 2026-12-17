@@ -1,8 +1,8 @@
 # TuneFlow — Milestone M3 Architecture: PostgreSQL Full-Text Music Search
 
-**Milestone:** M3 — PostgreSQL Full-Text Search (M3.1–M3.5 Complete — Release Review Ready)
-**Baseline:** `main` @ `05e0a67`
-**Status:** Implemented & Verified Locally (Pending Commit & Push Review)
+**Milestone:** M3 — PostgreSQL Full-Text Search (M3.1–M3.5 Complete)  
+**Baseline:** `main` @ `05e0a67` *(M3 implemented in `2686afe`–`7be8c1a`; current repo baseline `13e009e`)*  
+**Status:** Historical Milestone Spec (Implemented & Published; see [implementation-roadmap.md](implementation-roadmap.md))
 **References:**
 - [implementation-roadmap.md](implementation-roadmap.md)
 - [architecture-decisions.md](architecture-decisions.md)

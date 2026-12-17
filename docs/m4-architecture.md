@@ -189,7 +189,7 @@ flowchart TD
   SendReq -->|"401 on authenticated call"| SessionExpired["Clear ['auth', 'me'] -> null\nClear CSRF token -> Redirect /login?next=..."]
   SendReq -->|"403 csrf_invalid (stale token)"| RetryCsrf["Refresh GET /auth/csrf once & retry"]
 
-  RouteGuard["ProtectedRoute\n(e.g. /library, /account)"] --> CheckQuery{"['auth', 'me'] status"}
+  RouteGuard["ProtectedRoute\n(/account in M4; /library deferred to M5.5)"] --> CheckQuery{"['auth', 'me'] status"}
   CheckQuery -->|Loading| Spinner["Render loading skeleton"]
   CheckQuery -->|Unauthenticated| Redir["Navigate to /login?next=<safe_relative_path>"]
   CheckQuery -->|Authenticated| RenderOutlet["Render protected <Outlet />"]
@@ -213,8 +213,8 @@ To satisfy both the Double-Submit Cookie contract (`tuneflow_csrf` cookie + `X-C
    - **When anonymous:** If a valid `tuneflow_preauth_nonce` AND matching unexpired `tuneflow_csrf` (`> 60s` remaining TTL) are already present, **reuses both** without rotating (preventing Tab 2 from invalidating Tab 1). Otherwise generates missing/invalid nonce (`128`-bit URL-safe) and mints a fresh `"p"` token. Both set `HttpOnly=True`, `SameSite=Lax`, `Path=/`, `Secure` in prod, host-only (no `Domain`), `Max-Age=3600`.
    - **When authenticated:** If a valid unexpired `tuneflow_csrf` (`> 60s` remaining TTL) bound to `session:{session.id}` is already present, **reuses it** without overwriting the cookie; otherwise mints a fresh `"s"` token. Returns `{ "csrf_token": "<signed_token>" }` with `Cache-Control: no-store`.
 3. **Host-Only Cookies & Cross-Subdomain CSRF Token Delivery (`GET /auth/csrf`):**
-   - Because `tuneflow_session`, `tuneflow_preauth_nonce`, and `tuneflow_csrf` omit the `Domain` attribute, browsers scope them strictly as **host-only cookies on the API origin** (for example, `api.tuneflow.app` or `localhost:8000` / `api.localhost:8000`).
-   - Consequently, frontend JavaScript executing on a separate SPA subdomain (for example, `app.tuneflow.app` or `app.localhost:5173`) **cannot and must never attempt to** read `document.cookie` to inspect or extract `tuneflow_csrf`.
+   - Because `tuneflow_session`, `tuneflow_preauth_nonce`, and `tuneflow_csrf` omit the `Domain` attribute, browsers scope them strictly as **host-only cookies on the API origin** (for example, `api.tuneflow.app`, `localhost:8000`, or E2E `api.tuneflow.test:8000`).
+   - Consequently, frontend JavaScript executing on a separate SPA subdomain (for example, `app.tuneflow.app` or E2E `app.tuneflow.test:5173`) **cannot and must never attempt to** read `document.cookie` to inspect or extract `tuneflow_csrf`.
    - Instead, `apiClient` obtains the CSRF token exclusively over HTTPS/HTTP JSON via `GET /api/v1/auth/csrf` (`credentials: "include"`, `Cache-Control: no-store`, CORS `Access-Control-Allow-Credentials: true` for exact `FRONTEND_ORIGIN`):
      1. The API sets the host-only `HttpOnly` cookie(s) (`tuneflow_preauth_nonce` + `tuneflow_csrf` when anonymous, or session-bound `tuneflow_csrf` when authenticated) on the API origin and returns `{ "csrf_token": "<signed_token>" }` in the JSON body.
      2. The SPA stores `csrf_token` **solely in JavaScript module memory** (never `localStorage`, `sessionStorage`, or `document.cookie`) and attaches it as the `X-CSRF-Token` header on unsafe methods (`POST`, `PUT`, `PATCH`, `DELETE`, except the route-specific `skipCsrf` exemption on `POST /tracks/{id}/playback-url`).

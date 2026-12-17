@@ -3,7 +3,9 @@
 **Project type:** Full-stack music streaming platform  
 **Portfolio positioning:** Computer Engineering · Full-Stack Engineering · Backend Systems · Networking  
 **Architecture:** Modular monolith + object storage  
-**Status:** Ready for implementation  
+**Status:** Historical Initial Design Blueprint *(baseline M0–M5.2 now implemented on `main` @ `13e009e`)*  
+
+> **Historical Baseline Note:** Originally authored as the pre-implementation planning specification. Current milestone status lives in [implementation-roadmap.md](implementation-roadmap.md); approved revisions and implemented specs live in [architecture-decisions.md](architecture-decisions.md), [architecture-review.md](architecture-review.md), [m4-architecture.md](m4-architecture.md), and [m5-architecture.md](m5-architecture.md).
 
 ---
 
@@ -256,7 +258,8 @@ Use UUID primary keys for externally addressable entities. Use UTC timestamps. A
 | `users` | `id`, `email`, `password_hash`, `display_name`, `role`, `created_at`, `updated_at`, `is_active` | Listener/admin accounts |
 | `sessions` | `id`, `user_id`, `token_hash`, `created_at`, `expires_at`, `last_seen_at`, `revoked_at` | Revocable server-side sessions |
 | `artists` | `id`, `name`, `bio`, `image_key`, `created_at` | Artist catalog |
-| `albums` | `id`, `title`, `artist_id`, `release_date`, `cover_key`, `album_type`, `created_at` | Album metadata |
+| `albums` | `id`, `title`, `release_date`, `cover_key`, `album_type`, `search_vector`, `created_at`, `updated_at` | Album metadata *(artist credits moved to `album_artists`)* |
+| `album_artists` | `album_id`, `artist_id`, `artist_order`, `credit_role` | Supports multi-artist & collaborative albums *(replaces `albums.artist_id`)* |
 | `tracks` | `id`, `title`, `album_id`, `duration_ms`, `track_number`, `disc_number`, `audio_key`, `artwork_key`, `content_type`, `size_bytes`, `status`, `is_explicit`, `license_name`, `license_url`, `attribution`, `created_at`, `updated_at` | Track metadata and storage references |
 | `track_artists` | `track_id`, `artist_id`, `artist_order`, `credit_role` | Supports featured and multiple artists |
 | `genres` | `id`, `name`, `slug` | Genre catalog |
@@ -269,8 +272,7 @@ Use UUID primary keys for externally addressable entities. Use UTC timestamps. A
 ### 6.2 Relationships
 
 - One user has many sessions.
-- One artist can have many albums.
-- An album belongs to a primary artist; tracks can have multiple credited artists through `track_artists`.
+- Albums and artists are many-to-many through `album_artists` *(replaces the original single-artist `albums.artist_id` design; see [architecture-decisions.md](architecture-decisions.md))*; tracks can have multiple credited artists through `track_artists`.
 - One album has many tracks.
 - Tracks and genres are many-to-many.
 - One user owns many playlists.
@@ -288,7 +290,7 @@ Use UUID primary keys for externally addressable entities. Use UTC timestamps. A
 - `playlist_tracks` primary key `(playlist_id, track_id)` to prevent duplicate track entries in a playlist for MVP; unique `(playlist_id, position)`; `CHECK (position >= 0)`.
 - `liked_tracks` primary key `(user_id, track_id)`.
 - `play_events` unique `(user_id, idempotency_key)` and `CHECK (played_ms >= 0)`.
-- Index `tracks.status`, `tracks.album_id`, `albums.artist_id`, `track_artists.artist_id`, `play_events(user_id, created_at)`, `play_events(user_id, track_id, created_at)`, `play_events(created_at)`, and `playlist_tracks(playlist_id, position)`.
+- Index `tracks.status`, `tracks.album_id`, `album_artists.artist_id`, `track_artists.artist_id`, `play_events(user_id, created_at)`, `play_events(user_id, track_id, created_at)`, `play_events(created_at)`, and `playlist_tracks(playlist_id, position)`.
 - Add PostgreSQL full-text search vector/index for track title, album title, and artist name. Search across joined entities using a maintained search document or a query strategy tested with realistic catalog data.
 
 ### 6.4 Playlist reordering and quotas
@@ -681,7 +683,8 @@ APP_ENV=development
 APP_NAME=TuneFlow
 API_V1_PREFIX=/api/v1
 FRONTEND_ORIGIN=http://localhost:5173
-DATABASE_URL=postgresql+psycopg://tuneflow:tuneflow_dev@localhost:5432/tuneflow
+POSTGRES_HOST_PORT=5433
+DATABASE_URL=postgresql+psycopg://tuneflow:tuneflow_dev@localhost:5433/tuneflow
 SESSION_COOKIE_NAME=tuneflow_session
 SESSION_TTL_HOURS=168
 SESSION_COOKIE_SECURE=false

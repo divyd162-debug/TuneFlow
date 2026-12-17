@@ -1,8 +1,9 @@
 # TuneFlow — Milestone M5 Implementation Plan: Library, Playlists & Listening History
 
 **Milestone:** M5 — Library, Playlists & Listening History  
-**Baseline:** `main` @ `f0c06f33e1a2117657529d637825ab54d37c5b8a`
-**Status:** In Progress (`M5.1` Complete & Published; `M5.2` In Planning Review; `M5.3`–`M5.6` Pending)
+**Published M5.2 Source Baseline:** `main` @ `13e009e346f59086961cae6c3b480eb9d46fc2f6` (`feat(library): add liked-tracks API and tests`)  
+**Status:** In Progress (`M5.1` & `M5.2` Complete & Published; `M5.3`–`M5.6` Pending — pre-`M5.3` audit corrections pending review; Next Stage: `M5.3`)  
+**M5.3 Baseline Policy:** `13e009e346f59086961cae6c3b480eb9d46fc2f6` is the published M5.2 source baseline; the current working tree contains uncommitted pre-`M5.3` audit corrections (`AUD-01` implementation/tests and documentation reconciliation) that remain pending review and must be accepted before `M5.3` implementation begins. Refresh the definitive `M5.3` implementation baseline SHA after those pre-`M5.3` corrections have been reviewed, committed, pushed, and verified.
 **Architecture Spec:** [m5-architecture.md](m5-architecture.md)  
 **References:**
 - [Implementation Roadmap](implementation-roadmap.md)
@@ -13,13 +14,15 @@
 
 ---
 
-## 1. Repository Inspection Baseline (`f0c06f33e1a2117657529d637825ab54d37c5b8a`)
+## 1. Repository Inspection Baseline (`13e009e346f59086961cae6c3b480eb9d46fc2f6` — Published M5.2 Source Baseline)
 
-Verified directly against `/Users/divyadesai/Desktop/TuneFlow` at M5.2 planning start:
+Verified against the published M5.2 source baseline (`13e009e346f59086961cae6c3b480eb9d46fc2f6`, with `M5.1` & `M5.2` complete on `main`), alongside pending pre-`M5.3` working-tree audit corrections:
 
 1. **Git & Remote State:**
-   - Branch: `main`, tracking `origin/main` (`https://github.com/divyd162-debug/TuneFlow.git`), clean working tree (`nothing to commit`), up to date with `origin/main`.
-   - `HEAD`: `f0c06f33e1a2117657529d637825ab54d37c5b8a` (`feat(db): add M5 library, playlist, and play_events models and migration 0004`).
+   - Branch: `main`, tracking `origin/main` (`https://github.com/divyd162-debug/TuneFlow.git`). Any clean-tree note applies strictly to the historical repository state at commit `13e009e346f59086961cae6c3b480eb9d46fc2f6`; the current local working tree is **not** clean because pre-`M5.3` audit corrections (`AUD-01` implementation/tests and documentation reconciliation) remain uncommitted and pending review.
+   - `M5.1` commit: `f0c06f33e1a2117657529d637825ab54d37c5b8a` (`feat(db): add M5 library, playlist, and play_events models and migration 0004`; CI run `50032322345`).
+   - `M5.2` published baseline (`HEAD`): `13e009e346f59086961cae6c3b480eb9d46fc2f6` (`feat(library): add liked-tracks API and tests`; CI run `50045588748`).
+   - **Pre-`M5.3` Gate:** Current pre-`M5.3` audit corrections remain pending review and must be accepted before `M5.3` implementation begins. Refresh the definitive `M5.3` implementation baseline SHA after those pre-`M5.3` corrections have been reviewed, committed, pushed, and verified.
 2. **Alembic & Models (`backend/alembic/`, `backend/app/models/`):**
    - Current linear Alembic chain: `0001_initial_catalog.py` -> `0002_search_vectors.py` -> `0003_auth_constraints.py` -> `0004_library_playlists_history.py` (`0004 (head)`).
    - `backend/alembic/env.py` imports `app.models` and compares against `Base.metadata` (`NAMING_CONVENTION` in `backend/app/core/database.py`).
@@ -28,8 +31,9 @@ Verified directly against `/Users/divyadesai/Desktop/TuneFlow` at M5.2 planning 
 3. **Backend Modules (`backend/app/modules/`, `backend/app/core/`):**
    - `auth`: `dependencies.py` already provides `get_optional_auth_context`, `get_current_user`, `require_admin`, `require_origin_and_referer`, and `require_csrf` (which accepts both session-bound `"s"` tokens and pre-auth `tuneflow_preauth_nonce` `"p"` tokens).
    - `catalog`: `CatalogRepository` provides `get_published_track`, `list_published_tracks`, and eager-loading patterns (`selectinload` for `album`, `artist_credits -> artist`, `track_genres -> genre`); `catalog/service.py` exports `map_track_summary`; `catalog/schemas.py` exports `PaginatedResponse[T]` and `TrackSummary`.
-   - `playback`: `router.py` exposes `POST /tracks/{track_id}/playback-url` (CSRF-exempt, `validate_origin_and_referer`, `_validate_json_request_body`, `SlidingWindowRateLimiter`). `core/rate_limit.py` `compute_limiter_bucket_budgets()` partitions `RATE_LIMIT_MAX_TOTAL_BUCKETS = 20_000` across 6 M4 limiters (`login_ip`, `login_acct`, `register_ip`, `logout_ip`, `csrf_ip`, `playback_ip`); adding the 7th limiter (`playback_events`) stays deferred to **M5.4**.
-   - `api/v1/router.py` mounts `health`, `auth`, `users`, `catalog`, `media`, `playback`, `search` (no `library` router yet).
+   - `library` *(M5.2 Complete)*: `modules/library/{__init__,schemas,repository,service,router}.py` exposes `GET /me/liked-tracks`, `GET /me/liked-tracks/ids`, `PUT /me/liked-tracks/{track_id}`, and `DELETE /me/liked-tracks/{track_id}`, verified in `backend/tests/api/test_library_likes.py`.
+   - `playback`: `router.py` exposes `POST /tracks/{track_id}/playback-url` (CSRF-exempt, `validate_origin_and_referer`, `_validate_json_request_body`, `SlidingWindowRateLimiter`). `core/rate_limit.py` `compute_limiter_bucket_budgets()` partitions `RATE_LIMIT_MAX_TOTAL_BUCKETS = 20_000` across 6 limiters (`login_ip`, `login_acct`, `register_ip`, `logout_ip`, `csrf_ip`, `playback_ip`); adding the 7th limiter (`playback_events`) stays deferred to **M5.4**.
+   - `api/v1/router.py` mounts `health`, `auth`, `users`, `catalog`, `library`, `media`, `playback`, `search` (`playlists` not yet implemented).
 4. **Frontend (`frontend/src/`):**
    - `app/routes.tsx`: `/library` is currently a public `<PlaceholderRoute title="Your Library" />`; `/account` is wrapped in `<ProtectedRoute>`. No `/liked`, `/recently-played`, or `/playlist/:playlistId` routes exist.
    - `app/AppShell.tsx`: Desktop sidebar has Home (`/`), Search (`/search`), Library (`/library`); mobile header has Home, Search, and Auth controls; `<PlayerBar />` mounts in `<footer>` outside `<Outlet />`.
@@ -106,7 +110,8 @@ Execute strictly one stage at a time. Each stage ends with passing checks, clean
 
 ---
 
-### Stage M5.2 — Liked Tracks & Personal Library Backend (`modules/library`) *(In Planning Review)*
+### Stage M5.2 — Liked Tracks & Personal Library Backend (`modules/library`) *(Completed & Published @ `13e009e`)*
+- **Status:** **Completed & Published** in commit `13e009e346f59086961cae6c3b480eb9d46fc2f6` (CI run `50045588748` green across all 4 jobs).
 - **Objective:** Implement idempotent track liking/unliking and paginated liked-tracks retrieval scoped strictly to the authenticated session user and published tracks, without touching playlists, playback events, rate limiters, migrations, or frontend code.
 - **Dependencies:** M5.1 (`liked_tracks` table in `models/library.py` & migration `0004`), M4 (`auth/dependencies.py`), M1 (`catalog/repository.py`, `catalog/service.py`, `catalog/schemas.py`).
 - **Files / Modules Affected:**
@@ -171,7 +176,7 @@ Execute strictly one stage at a time. Each stage ends with passing checks, clean
 
 ---
 
-### Stage M5.3 — Playlist CRUD, Visibility, Membership & Safe Reordering (`modules/playlists`)
+### Stage M5.3 — Playlist CRUD, Visibility, Membership & Safe Reordering (`modules/playlists`) *(Pending — Next Stage)*
 - **Objective:** Implement playlist CRUD, private/public UUID-URL visibility enforcement, track membership management, and transaction-safe positive-offset track reordering.
 - **Dependencies:** M5.1 (`playlists`, `playlist_tracks`), M4 (`auth/dependencies.py`), M1 (`catalog/repository.py`, `catalog/service.py`).
 - **Files / Modules Affected:**

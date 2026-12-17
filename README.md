@@ -2,7 +2,7 @@
 
 TuneFlow is a self-hosted, modular-monolith music streaming platform built with FastAPI, PostgreSQL 16, React, TypeScript, and Vite. It delivers license-cleared MP3 audio streaming over HTTP Byte-Range requests, continuous SPA playback across route changes, and PostgreSQL Full-Text Search with weighted relevance ranking and transactional index synchronization.
 
-> **Current Status:** Milestones **M0–M4** implemented and verified locally (Foundation, Catalog Browse, Persistent Audio Playback, PostgreSQL Full-Text Search, and Authentication, Sessions & Security Controls). Milestones **M5–M8** (User Libraries/Playlists, Cloudflare R2 Admin Uploads, Deployment) are planned on the roadmap and not yet implemented.
+> **Current Status:** Milestones **M0–M4** (Foundation, Catalog Browse, Persistent Audio Playback, PostgreSQL Full-Text Search, and Authentication, Sessions & Security Controls), **M5.1** (Library, Playlist & Play-Event Schema/`0004`), and **M5.2** (Liked-Tracks Backend API) are implemented on `main` (`13e009e`). **M5.3–M5.6** (Playlists CRUD/Reordering, Playback Events/Recently Played, Frontend Library/Telemetry UI, and Library E2E) and **M6–M8** (Cloudflare R2 Admin Uploads, Hardening, and Deployment) remain planned on the roadmap.
 
 ---
 
@@ -25,11 +25,12 @@ TuneFlow is a self-hosted, modular-monolith music streaming platform built with 
 
 Independent and license-cleared music catalogs need reliable browser audio seeking, strict publication metadata guarantees, and fast multi-entity search without operating separate search clusters or leaking unpublished drafts.
 
-### Implemented Capabilities (M0–M3)
+### Implemented Capabilities (M0–M5.2)
 - **Catalog & Visibility Rules (M1):** Public browsing across Home, Artists, Albums, Tracks, and Genres (`GET /api/v1/home`, `/tracks`, `/albums`, `/artists`, `/genres`). Multi-artist credits (`album_artists`, `track_artists`) are ordered and serialized. PostgreSQL `CHECK` constraints enforce complete licensing (`license_name`, `license_url`, `attribution`) and audio metadata (`duration_ms`, `size_bytes`, `audio_key`) before publishing. Draft and archived tracks—and albums/artists with zero published tracks—never appear in public endpoints.
 - **Persistent Audio & Byte-Range Streaming (M2):** Anonymous playback of published tracks via HMAC-signed capability URLs (`POST /api/v1/tracks/{track_id}/playback-url` + `GET`/`HEAD /api/v1/media/stream`) with strict `Origin` checks, rate limiting, path-traversal/symlink protection, and RFC 9110 `200`/`206`/`416` byte-range streaming.
 - **PostgreSQL Full-Text Search (M3):** Weighted `TSVECTOR` + `GIN` search across published tracks, albums, and artists (`GET /api/v1/search`), transactional search-vector updates, and a responsive `/search` UI with 300ms debouncing, URL sync, category tabs, and pagination.
 - **Authentication, Sessions & Security Controls (M4):** Argon2id password hashing (`max_concurrency=4`, thread-lifetime semaphore protection), canonical email validation (`0003_auth_constraints.py`), opaque 256-bit `HttpOnly` SHA-256 cookie sessions, signed context-bound Double-Submit CSRF (`GET /api/v1/auth/csrf`, `tuneflow_csrf`, `tuneflow_preauth_nonce`), strict `Origin`/`Referer` & exact-origin credentialed CORS, bounded IPv6-`/64`-aware rate limiting, server-side RBAC (`listener`/`admin` + `scripts/create_admin.py`), sensitive log redaction, `/login`, `/register`, `/account`, and separate-subdomain Playwright E2E coverage.
+- **Library Foundation & Liked Tracks API (M5.1–M5.2):** Additive M5 schema & models via `0004_library_playlists_history.py` (`playlists`, `playlist_tracks`, `liked_tracks`, `play_events`), plus authenticated session-scoped liked-tracks endpoints (`GET /api/v1/me/liked-tracks`, `GET /api/v1/me/liked-tracks/ids`, idempotent `PUT`/`DELETE /api/v1/me/liked-tracks/{track_id}` with `Origin`/CSRF checks, published-track enforcement, stale-like `DELETE` cleanup, and `Cache-Control: private, no-store` response headers).
 
 ---
 
@@ -52,30 +53,34 @@ TuneFlow uses a **Modular Monolith** backend paired with a single-page React app
 ```text
 TuneFlow/
 ├── backend/
-│   ├── alembic/versions/       # 0001_initial_catalog.py, 0002_search_vectors.py
+│   ├── alembic/versions/       # 0001_initial_catalog.py .. 0004_library_playlists_history.py
 │   ├── app/
 │   │   ├── api/v1/             # health.py, router.py
-│   │   ├── core/               # config.py, database.py, errors.py, logging.py, rate_limit.py
-│   │   ├── models/             # catalog.py, user.py, session.py
+│   │   ├── core/               # config.py, database.py, errors.py, logging.py, rate_limit.py, security.py
+│   │   ├── models/             # catalog.py, library.py, playback.py, playlist.py, session.py, user.py
 │   │   └── modules/
+│   │       ├── auth/           # Session auth, CSRF, rate-limit, and RBAC dependencies/routes
 │   │       ├── catalog/        # Public catalog browsing repository, service, schemas, router
+│   │       ├── library/        # Authenticated liked-tracks repository, service, schemas, router
 │   │       ├── media/          # MediaStorage protocol, LocalStorage adapter, range streaming
 │   │       ├── playback/       # Signed playback URL issuance
-│   │       └── search/         # indexer.py, query.py, repository.py, service.py, schemas.py, router.py
-│   ├── scripts/                # generate_demo_audio.py, seed.py, reindex_search.py
+│   │       ├── search/         # indexer.py, query.py, repository.py, service.py, schemas.py, router.py
+│   │       └── users/          # /users/me profile read/update
+│   ├── scripts/                # create_admin.py, generate_demo_audio.py, seed.py, reindex_search.py
 │   └── tests/                  # unit/, integration/, api/
+├── docs/                       # Blueprint, ADRs, roadmap, risk register, M3–M5 plans, release notes
 └── frontend/
-    ├── e2e/                    # Playwright specs (player.spec.ts, search.spec.ts)
+    ├── e2e/                    # auth.spec.ts, player.spec.ts, search.spec.ts, helpers/db_fixture.py
     └── src/
         ├── app/                # App.tsx, AppShell.tsx, routes.tsx, ErrorBoundary.tsx
-        ├── features/           # home/, catalog/, player/, search/
-        ├── shared/             # api/ (client, catalog, playback, search), ui/, lib/
+        ├── features/           # auth/, home/, catalog/, player/, search/
+        ├── shared/             # api/ (auth, catalog, client, playback, search), ui/, lib/
         └── stores/             # playerStore.ts (Zustand client player & queue state)
 ```
 
 - **Backend Architecture:** Every domain module follows a `router -> service -> repository` separation over request-scoped `AsyncSession` instances. Errors adhere to `{ "error": { "code", "message", "request_id" } }`.
-- **Frontend Architecture:** TanStack Query owns server state (catalog & search results); Zustand (`playerStore`) owns client playback and queue state (ADR-004).
-- **Database Architecture:** Core tables include `artists`, `albums`, `album_artists`, `tracks`, `track_artists`, `genres`, `track_genres`, plus M4-ready `users` and `sessions` tables.
+- **Frontend Architecture:** TanStack Query owns server state (auth, profile, catalog, search results); Zustand (`playerStore`) owns client playback and queue state (ADR-004).
+- **Database Architecture:** Implemented tables across `0001`–`0004` include `artists`, `albums`, `album_artists`, `tracks`, `track_artists`, `genres`, `track_genres`, `users`, `sessions`, plus M5 tables `playlists`, `playlist_tracks`, `liked_tracks`, and `play_events`.
 
 ---
 
@@ -121,7 +126,7 @@ TuneFlow implements search directly inside PostgreSQL 16 without external search
     - Ubuntu/Debian: `sudo apt-get install -y ffmpeg`
     - Verify: `ffmpeg -version && ffprobe -version`
   - **Chromium (Playwright):** Required only for running real-browser E2E tests (`npx playwright install chromium`).
-- **External Services (Current Scope M0–M3):** None required. Audio files are served from `LOCAL_MEDIA_ROOT`. (Cloudflare R2 is planned for M6.)
+- **External Services (Current Scope M0–M5.2):** None required. Audio files are served from `LOCAL_MEDIA_ROOT`. (Cloudflare R2 is planned for M6.)
 
 ### 1. Environment Configuration
 Copy `.env.example` to `.env` at the repository root and adjust values if needed (never commit `.env` or real secrets):
@@ -168,7 +173,7 @@ Run all backend CLI commands from `backend/` with your `.venv` activated (and `D
 ```bash
 cd backend
 
-# 1. Apply migrations (0001 catalog schema + 0002 search vectors & GIN/prefix indexes)
+# 1. Apply migrations (0001–0004: catalog, search vectors, auth constraints, library/playlists/play_events)
 alembic upgrade head
 
 # 2. Verify SQLAlchemy metadata matches database schema
@@ -190,9 +195,12 @@ python -m scripts.reindex_search
 
 ### Start Development Servers
 ```bash
-# Terminal 1 — Backend API (must run --workers 1 for in-memory rate limiting)
+# Terminal 1 — Backend API (runs 1 process under --reload; never combine --reload with --workers)
 cd backend
-.venv/bin/uvicorn app.main:app --reload --port 8000 --workers 1
+.venv/bin/uvicorn app.main:app --reload --port 8000
+
+# Non-reload single-worker mode (E2E / production-like per ADR-005):
+# .venv/bin/uvicorn app.main:app --port 8000 --workers 1
 
 # Terminal 2 — Frontend SPA
 cd frontend
@@ -224,8 +232,17 @@ Ensure `tuneflow_test` (or your test DB) is migrated and seeded with demo audio 
 ```bash
 cd frontend
 npx playwright install chromium
-CI=1 npx playwright test --reporter=list
+
+# Localhost playback & search specs (auto-starts backend & Vite dev server)
+DATABASE_URL="postgresql+psycopg://tuneflow:tuneflow_dev@localhost:5433/tuneflow_test" \
+E2E_DATABASE_URL="postgresql+psycopg://tuneflow:tuneflow_dev@localhost:5433/tuneflow_test" \
+FRONTEND_ORIGIN="http://127.0.0.1:5173" \
+PLAYBACK_RATE_LIMIT_PER_MINUTE="100" \
+VITE_API_BASE_URL="http://127.0.0.1:8000/api/v1" \
+PLAYWRIGHT_BASE_URL="http://127.0.0.1:5173" \
+npx playwright test e2e/player.spec.ts e2e/search.spec.ts
 ```
+*(The full suite including `e2e/auth.spec.ts` runs over same-site subdomains `http://app.tuneflow.test:5173` <-> `http://api.tuneflow.test:8000`, matching CI's `e2e-subdomain` job in `.github/workflows/ci.yml`.)*
 
 ---
 
@@ -259,6 +276,8 @@ CI=1 npx playwright test --reporter=list
 - [M4 Architecture Specification](docs/m4-architecture.md)
 - [M4 Release Notes](docs/releases/m4.md)
 - [M4.1 Argon2id 512 MiB Benchmark Report](docs/m4.1-benchmark-report.md)
+- [M5 Architecture Specification](docs/m5-architecture.md)
+- [M5 Implementation Plan](docs/m5-implementation-plan.md)
 - [Implementation Roadmap (M0–M8)](docs/implementation-roadmap.md)
 - [Architecture Decisions (ADRs)](docs/architecture-decisions.md)
 - [Architecture Review](docs/architecture-review.md)
@@ -266,6 +285,6 @@ CI=1 npx playwright test --reporter=list
 - [Technical Blueprint](docs/TuneFlow_Technical_Blueprint.md)
 
 ### Future Roadmap
-- **M5:** Library, Playlists & Best-Effort Listening History
+- **M5.3–M5.6 (Remaining M5 Scope — M5.1 & M5.2 Complete):** Playlists CRUD/reordering (`M5.3`), playback events & recently played (`M5.4`), Library/Playlist/History frontend UI & telemetry (`M5.5`), and M5 Playwright E2E verification (`M5.6`).
 - **M6:** Cloudflare R2 Storage & Admin Media Upload Pipeline (`FFprobe`/`FFmpeg` + `Pillow`)
 - **M7–M8:** Full-Suite Hardening & Production Deployment

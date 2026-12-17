@@ -258,7 +258,7 @@ All endpoints adhere to TuneFlow's standard error envelope:
   - `__init__.py`, `schemas.py`, `service.py`, `router.py`.
 - `backend/app/api/v1/router.py` — include `auth_router` and `users_router`.
 - `backend/scripts/create_admin.py` — secure operator CLI using `getpass.getpass()`.
-- `backend/scripts/cleanup_sessions.py` — optional/documented CLI to prune expired/revoked sessions.
+- `backend/scripts/cleanup_sessions.py` — *(optional future CLI proposal; not currently implemented in `backend/scripts/`)*.
 - `.env.example` — add optional new documented defaults (`CSRF_COOKIE_NAME`, `AUTH_LOGIN_IP_RATE_LIMIT`, etc., keeping existing vars intact).
 
 ### 5.2 Frontend (`frontend/`)
@@ -270,7 +270,7 @@ All endpoints adhere to TuneFlow's standard error envelope:
   - `ProtectedRoute.tsx` — checks `useAuthQuery()`, renders loading skeleton while pending, redirects anonymous users to `/login?next=...`.
   - `AccountPage.tsx` (or `/account` profile view) — renders `GET /users/me` and edits `display_name` via `PATCH /users/me`.
 - `frontend/src/app/AppShell.tsx` — add Sign In / Register links when anonymous and User badge + Account link + Logout button when authenticated (both desktop sidebar and mobile header), keeping `<PlayerBar />` mounted outside `<Outlet />`.
-- `frontend/src/app/routes.tsx` — wire `/login`, `/register`, protected `/account`, and wrap `/library` in `<ProtectedRoute>`.
+- `frontend/src/app/routes.tsx` — wire `/login`, `/register`, and protected `/account` *(wrapping `/library` in `<ProtectedRoute>` deferred to M5.5)*.
 
 ---
 
@@ -317,7 +317,7 @@ All endpoints adhere to TuneFlow's standard error envelope:
   1. Update `client.ts` (`204` support, `apiPatch`/`apiPut`/`apiDelete`, in-memory CSRF token fetch/injection + 401 cache invalidation + 403 stale-CSRF single retry). Pass `{ skipCsrf: true }` in `playback.ts`.
   2. Create `shared/api/auth.ts` with TanStack Query hooks (`useAuthQuery` on `["auth", "me"]`, login/register/logout/profile mutations).
   3. Build `LoginPage.tsx`, `RegisterPage.tsx`, `AccountPage.tsx`, and `ProtectedRoute.tsx` with safe `next` URL validation (rejecting external URLs like `//evil.com` or `https://...`).
-  4. Update `AppShell.tsx` navigation and `routes.tsx` (`/login`, `/register`, `/account`, protected `/library`).
+  4. Update `AppShell.tsx` navigation and `routes.tsx` (`/login`, `/register`, protected `/account`; protecting `/library` deferred to M5.5).
 - **Risks:** Duplicating user state in Zustand (forbidden—keep strictly in TanStack Query); unmounting `<PlayerBar />` on login/logout redirects (avoided by keeping `<PlayerBar />` outside `<Outlet />`); storing CSRF or auth data in `localStorage` (strictly prohibited).
 - **Tests:** Vitest + RTL tests for form validation, loading/error states, auth bootstrap, `ProtectedRoute` redirect + safe `next` sanitization, CSRF header injection & `playback-url` exemption, logout cache clearing, 401 session-expiry handling, assertion that `localStorage`/`sessionStorage` contain zero tokens/credentials.
 - **Exit Criteria:** `tsc --noEmit`, `eslint`, `vitest run`, `vite build` all pass cleanly.
@@ -383,7 +383,7 @@ Implement Phase M4.3 ONLY (Frontend Authentication):
 1. Update frontend/src/shared/api/client.ts to handle 204 No Content, add apiPatch/apiPut/apiDelete, manage an in-memory CSRF token fetched solely from GET /auth/csrf JSON (never reading document.cookie and never storing in localStorage/sessionStorage), clear/refresh the in-memory token after login/register/logout, inject X-CSRF-Token on unsafe methods (except skipCsrf: true on playback-url), clear ["auth", "me"] on 401, and retry once on stale CSRF 403.
 2. Create frontend/src/shared/api/auth.ts with TanStack Query hooks (useAuthQuery on ["auth", "me"], login, register, logout, updateProfile). Never duplicate user state in Zustand.
 3. Build frontend/src/features/auth/{LoginPage,RegisterPage,AccountPage,ProtectedRoute}.tsx with form validation, loading/error states, and safe relative-path redirect validation on ?next=.
-4. Update frontend/src/app/AppShell.tsx (desktop sidebar + mobile header auth actions) and routes.tsx (/login, /register, protected /account, and ProtectedRoute around /library), preserving PlayerBar and the single <audio> element outside <Outlet />.
+4. Update frontend/src/app/AppShell.tsx (desktop sidebar + mobile header auth actions) and routes.tsx (/login, /register, protected /account; note: wrapping /library in ProtectedRoute was deferred to M5.5), preserving PlayerBar and the single <audio> element outside <Outlet />.
 5. Add Vitest + React Testing Library tests covering validation, loading/API errors, auth bootstrap, ProtectedRoute redirect, logout cache invalidation, CSRF header injection, 401 session-expiry handling, and zero auth secrets in browser storage.
 
 Do NOT add M5 library/playlist APIs. Run npm run typecheck, npm run lint, npm test, and npm run build, report exact results, and stop after M4.3.
@@ -404,7 +404,7 @@ Implement Phase M4.4 ONLY (Security Testing & Integration):
    - Listener cannot access admin protection (verified via backend API / session check or test assertion without fake prod routes)
    - Invalid credentials show generic error
    - Existing audio playback (player.spec.ts & search.spec.ts) remains functional across auth transitions
-   - Separate-subdomain same-site topology (app.localhost:5173 -> api.localhost:8000): verify document.cookie on SPA origin has zero tuneflow_* cookies, SPA fetches CSRF via GET /auth/csrf JSON, and register -> profile edit -> reload -> logout -> login work end-to-end
+   - Separate-subdomain same-site topology (implemented on app.tuneflow.test:5173 -> api.tuneflow.test:8000, since Chromium treats *.localhost as cross-site): verify document.cookie on SPA origin has zero tuneflow_* cookies, SPA fetches CSRF via GET /auth/csrf JSON, and register -> profile edit -> reload -> logout -> login work end-to-end
 2. Verify CI configuration (.github/workflows/ci.yml) runs all backend, frontend, and Playwright E2E checks cleanly on PostgreSQL 16 (configure E2E auth rate-limit env vars if needed).
 3. Run the complete verification suite: ruff check, ruff format --check, mypy app, pytest, npm run typecheck, npm run lint, npm test, npm run build, and full Playwright E2E (CI=1 npx playwright test).
 4. Create docs/releases/m4.md summarizing M4 verification results and update README.md/implementation-roadmap.md if approved.
@@ -458,7 +458,7 @@ Report exact commands and outputs, and stop after M4.4.
 3. User logs out and logs back in via `/login`.
 4. Full page reload preserves authenticated user state (header/sidebar & `/account`).
 5. User logs out and session is invalidated (`GET /auth/me` returns `401` after reload).
-6. Anonymous visitor navigating to protected `/library` or `/account` is redirected to `/login?next=...`.
+6. Anonymous visitor navigating to protected `/account` *(and `/library` once protected in M5.5)* is redirected to `/login?next=...`.
 7. Listener user cannot access admin-protected resource (verified via real backend RBAC / API check).
 8. Invalid credentials on `/login` display generic `"Invalid email or password"` error.
 9. Existing audio playback (`player.spec.ts` & `search.spec.ts`) continues working before, during, and after auth flows with single `<audio>` element preserved.
@@ -498,7 +498,7 @@ Report exact commands and outputs, and stop after M4.4.
 
 | # | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|---|
-| **1** | **Cookie behavior across frontend/API origins** (`localhost:5173` vs `8000`, `app.localhost:5173` vs `api.localhost:8000`, or `app.tuneflow.app` vs `api.tuneflow.app`) | High | High | Deploy production SPA and API on same-site subdomains (`https://app.tuneflow.app` + `https://api.tuneflow.app`) or behind a same-origin reverse proxy with `SameSite=Lax`; deliver `csrf_token` in `GET /auth/csrf` JSON body so frontend never relies on `document.cookie` across subdomains; ensure `credentials: "include"` on all API calls; treat cross-site deployments as out-of-scope unless separately reviewed with `SameSite=None; Secure`. |
+| **1** | **Cookie behavior across frontend/API origins** (`localhost:5173` vs `8000`, E2E `app.tuneflow.test:5173` vs `api.tuneflow.test:8000`, or `app.tuneflow.app` vs `api.tuneflow.app`) | High | High | Deploy production SPA and API on same-site subdomains (`https://app.tuneflow.app` + `https://api.tuneflow.app`) or behind a same-origin reverse proxy with `SameSite=Lax`; deliver `csrf_token` in `GET /auth/csrf` JSON body so frontend never relies on `document.cookie` across subdomains; ensure `credentials: "include"` on all API calls; treat cross-site deployments as out-of-scope unless separately reviewed with `SameSite=None; Secure`. |
 | **2** | **CSRF token initialization & rotation races** | Medium | High | Fetch CSRF token lazily in `apiClient` before unsafe calls; rotate/invalidate `tuneflow_csrf` server-side on both login/register AND logout and clear in-memory token client-side; auto-retry once on `403 csrf_invalid` after refreshing `/auth/csrf`. |
 | **3** | **Session revocation correctness** | Medium | High | Enforce `revoked_at IS NULL` and `expires_at > now` and `user.is_active` in one authoritative `AuthRepository.get_active_session_with_user` query; clear cookies on logout even if session already expired. |
 | **4** | **Concurrent login & session rotation** | Low | Medium | Execute old-session revocation + new-session insert in one DB transaction; target only the current cookie's `token_hash` (not all user sessions), preventing cross-device logouts. |

@@ -1,8 +1,9 @@
 # TuneFlow — Milestone M5 Architecture: Library, Playlists & Listening History
 
 **Milestone:** M5 — Library, Playlists & Listening History  
-**Baseline:** `main` @ `f0c06f33e1a2117657529d637825ab54d37c5b8a`
-**Status:** In Progress (`M5.1` Complete & Published; `M5.2` In Planning Review; `M5.3`–`M5.6` Pending)
+**Published M5.2 Source Baseline:** `main` @ `13e009e346f59086961cae6c3b480eb9d46fc2f6` (`feat(library): add liked-tracks API and tests`)  
+**Status:** In Progress (`M5.1` & `M5.2` Complete & Published; `M5.3`–`M5.6` Pending — pre-`M5.3` audit corrections pending review; Next Stage: `M5.3`)  
+**M5.3 Baseline Policy:** `13e009e346f59086961cae6c3b480eb9d46fc2f6` is the published M5.2 source baseline. The current working tree contains uncommitted pre-`M5.3` audit corrections (`AUD-01` implementation/tests and documentation reconciliation) that remain pending review and must be accepted before `M5.3` implementation begins. Refresh the definitive `M5.3` implementation baseline SHA after those pre-`M5.3` corrections have been reviewed, committed, pushed, and verified.
 **References:**
 - [Implementation Roadmap](implementation-roadmap.md)
 - [M5 Implementation Plan](m5-implementation-plan.md)
@@ -410,7 +411,7 @@ Inspecting `frontend/src/features/player/useAudioController.ts` and `frontend/sr
 ### 6.5 Recently Played Ordering, Collapsing & Retention
 - **`GET /api/v1/me/recently-played`:** Collapses repeated plays of the same track to its **latest occurrence** using server-authoritative `created_at`:
   `ROW_NUMBER() OVER (PARTITION BY pe.track_id ORDER BY pe.created_at DESC, pe.id DESC) = 1`, joined with `tracks` (`WHERE tracks.status = 'published'`), ordered by `created_at DESC, id DESC`, paginated (`page`, `page_size <= 50`). Returns `played_at = play_events.created_at`. Untrusted `started_at` is never used for ordering. Meanwhile `play_events` preserves full raw rows for future Phase 2 recommendation signals.
-- **Retention & DB growth (Risk R-10):** Addressed via (1) `POST /playback/events` per-user rate limit (`30/60s`), (2) single-event-per-play threshold gating, (3) `ix_play_events_created_at` index, and (4) a documented 90-day retention policy with an operator cleanup script (`scripts/cleanup_play_events.py`, analogous to `scripts/cleanup_sessions.py`) deleting rows older than `PLAY_EVENTS_RETENTION_DAYS=90` in bounded batches.
+- **Retention & DB growth (Risk R-10):** Addressed via (1) `POST /playback/events` per-user rate limit (`30/60s`), (2) single-event-per-play threshold gating, (3) `ix_play_events_created_at` index, and (4) a documented 90-day retention policy with an operator cleanup script (`scripts/cleanup_play_events.py`, planned for M5.4 under `backend/scripts/` alongside `create_admin.py` and `reindex_search.py`; note earlier M4 plans proposed `scripts/cleanup_sessions.py`, which has not been implemented) deleting rows older than `PLAY_EVENTS_RETENTION_DAYS=90` in bounded batches.
 
 ---
 

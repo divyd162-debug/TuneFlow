@@ -1,12 +1,12 @@
 # TuneFlow — Comprehensive Architecture Review & Planning Report
 
-**Phase:** Planning (No Application Code Written)  
-**Status:** Ready for User Review & Approval  
+**Phase:** Historical Pre-Implementation Planning Snapshot *(No Application Code Written at Time of Authoring)*  
+**Status:** Historical Record *(Approved at Planning; M0–M5.2 are now implemented on `main` @ `13e009e` — see [implementation-roadmap.md](implementation-roadmap.md))*  
 **Related Planning Docs:**
-- [architecture-decisions.md](file:///Users/divyadesai/Desktop/TuneFlow/docs/architecture-decisions.md)
-- [implementation-roadmap.md](file:///Users/divyadesai/Desktop/TuneFlow/docs/implementation-roadmap.md)
-- [risk-register.md](file:///Users/divyadesai/Desktop/TuneFlow/docs/risk-register.md)
-- [TuneFlow_Technical_Blueprint.md](file:///Users/divyadesai/Desktop/TuneFlow/docs/TuneFlow_Technical_Blueprint.md)
+- [architecture-decisions.md](architecture-decisions.md)
+- [implementation-roadmap.md](implementation-roadmap.md)
+- [risk-register.md](risk-register.md)
+- [TuneFlow_Technical_Blueprint.md](TuneFlow_Technical_Blueprint.md)
 
 ---
 
@@ -46,7 +46,7 @@
 | Category | Target |
 |---|---|
 | **Performance** | Paginated list endpoints (`page_size <= 50`); PostgreSQL GIN index for search; zero audio bytes buffered in FastAPI RAM; `boto3` network calls offloaded via `asyncio.to_thread`. |
-| **Security** | No tokens in `localStorage`/`sessionStorage`; Argon2id hashing; `HttpOnly` + `SameSite=Lax` + `Secure` (prod) cookies; **session-bound synchronizer CSRF** + **short-lived `HttpOnly` host-only pre-auth nonce cookie + HMAC token** (rotated on login) + strict `Origin` check (with non-mutating `/playback-url` CSRF-exempt); single-worker/single-instance in-memory rate limiting honoring **`TRUSTED_PROXY_IPS`**; redacted logs. |
+| **Security** | No tokens in `localStorage`/`sessionStorage`; Argon2id hashing; `HttpOnly` + `SameSite=Lax` + `Secure` (prod) cookies; **signed context-bound Double-Submit CSRF** (`tuneflow_csrf` + `X-CSRF-Token`, HMAC-SHA256-bound to `session.id` when authenticated) + **short-lived `HttpOnly` host-only pre-auth nonce cookie + HMAC token** (rotated on login) + strict `Origin` check (with non-mutating `/playback-url` CSRF-exempt); single-worker/single-instance in-memory rate limiting honoring **`TRUSTED_PROXY_IPS`**; redacted logs. |
 | **Reliability** | `GET /health/live` and `GET /health/ready` operational probes; transaction-safe DB writes; graceful `<audio>` error & URL-expiry recovery. |
 | **Maintainability** | Strict TypeScript + Ruff/Mypy on Python; modular monolith with thin routes and domain services; Alembic migrations from empty DB. |
 | **Testability** | >= 90% coverage on critical backend domain services; negative security tests for all auth/ownership rules; Playwright E2E for 8 core journeys. |
@@ -56,7 +56,7 @@
 
 ## 4. Final Recommended Technology Stack
 
-*(Full evaluation & alternatives in [architecture-decisions.md](file:///Users/divyadesai/Desktop/TuneFlow/docs/architecture-decisions.md).)*
+*(Full evaluation & alternatives in [architecture-decisions.md](architecture-decisions.md).)*
 
 - **Frontend:** React + TypeScript (`strict`) + Vite + Tailwind CSS + shadcn/ui + React Router + TanStack Query (server state) + Zustand (player/UI state).
 - **Backend:** Python 3.12+ + FastAPI + Pydantic v2 + Async SQLAlchemy 2.0 (`psycopg` v3) + Alembic + `argon2-cffi` + `boto3` + **FFmpeg/FFprobe** (MP3 stream/duration & frame-decode validation) + **Pillow** (artwork decode, dimension & decompression-bomb validation).
@@ -86,7 +86,7 @@ flowchart TD
 ### Missing Components & Architectural Weaknesses Identified in Blueprint
 
 1. **Missing Artwork Upload Endpoints:** The blueprint defines `MAX_ARTWORK_UPLOAD_BYTES` and `artwork_key`/`cover_key` but omits `/admin/uploads/artwork-url` in the API contract. **Fix:** Add `POST /admin/uploads/artwork-url` sharing the `uploads` verification pipeline.
-2. **Missing CSRF Token Delivery & Pre-Auth Context Binding:** Cookie auth requires CSRF protection, and `/auth/csrf` was omitted from the blueprint endpoints. Naive unsigned Double-Submit cookies can be overwritten from sibling subdomains or replayed across contexts. **Fix:** Add `GET /api/v1/auth/csrf` and implement **session-bound synchronizer CSRF tokens** for authenticated users, plus a **short-lived `HttpOnly`, host-only pre-authentication nonce cookie (`tuneflow_preauth_nonce`) paired with an HMAC-SHA256 CSRF token** for `/auth/login` and `/auth/register` (rotated upon login), combined with strict `Origin`/`Referer` validation.
+2. **Missing CSRF Token Delivery & Pre-Auth Context Binding:** Cookie auth requires CSRF protection, and `/auth/csrf` was omitted from the blueprint endpoints. Naive unsigned Double-Submit cookies can be overwritten from sibling subdomains or replayed across contexts. **Fix:** Add `GET /api/v1/auth/csrf` and implement **signed context-bound Double-Submit CSRF tokens** (`tuneflow_csrf` cookie + `X-CSRF-Token` header HMAC-SHA256-bound to `session_id`) for authenticated users, plus a **short-lived `HttpOnly`, host-only pre-authentication nonce cookie (`tuneflow_preauth_nonce`) paired with an HMAC-SHA256 CSRF token** for `/auth/login` and `/auth/register` (rotated upon login), combined with strict `Origin`/`Referer` validation.
 3. **Missing Upload Orphan & Rejection Lifecycle:** Presigned `PUT` URLs uploaded to R2 without calling `/complete`, or failing validation, leave orphaned files. **Fix:** Add an `uploads` table (`pending`, `completed`, `rejected`, `expired`), delete rejected objects via `delete_object()`, clean temp files in `finally:`, and configure an R2 lifecycle rule.
 4. **Synchronous `boto3` / Subprocess Blocking Risk:** `boto3` network calls (`head_object`, ranged/streamed `get_object`, `delete_object`) and `ffprobe`/`ffmpeg` execution would block FastAPI's async event loop or hang if uninterruptible. **Fix:** Wrap `boto3` I/O in `asyncio.to_thread()` and execute `ffprobe`/`ffmpeg` via **`asyncio.create_subprocess_exec`** (`shell=False`, non-root, restricted temp storage, no network access) with strict timeouts and explicit **`proc.kill()`** termination on timeout.
 5. **Rate Limiting Without Redis & Proxy Spoofing:** In-memory rate limiting works **only with 1 Uvicorn worker (`--workers 1`) and 1 application instance/container**, and client IP extraction is vulnerable to `X-Forwarded-For` spoofing if blindly trusted. **Fix:** Enforce 1 worker / 1 instance for MVP (ADR-005), only read forwarded IP headers from explicitly configured **`TRUSTED_PROXY_IPS`**, rate-limit `/auth/login`, `/auth/register`, `POST /tracks/{id}/playback-url`, and admin uploads, and define migration triggers to Redis/Cloudflare WAF.
@@ -164,7 +164,7 @@ Temporary negative positions would violate `CHECK (position >= 0)`. Instead, `PU
 
 ### 6.6 `play_events` Trust Boundary & Idempotency
 
-Client-reported `played_ms`, `started_at`, and `source` are **untrusted client input** (`ended_at` is omitted in MVP). The backend applies basic sanity bounds (`0 <= played_ms <= track.duration_ms * 2`, published track check, meaningful-play threshold check), enforces a per-user `30/60s` sliding-window rate limit (`429`/`503` + `Retry-After`), uses server-generated `created_at` (never untrusted `started_at`) for `GET /me/recently-played` ordering and `played_at`, and enforces full canonical `(user_id, idempotency_key)` deduplication (`200` if identical `track_id`, `played_ms`, UTC `started_at`, and `source`; `409 idempotency_key_conflict` if any field differs). Events are strictly for **best-effort listening history ("Recently Played") and future recommendation signals**—never authoritative proof of playback (e.g., billing, royalties, or compliance audits). *(See finalized details in [m5-architecture.md](file:///Users/divyadesai/Desktop/TuneFlow/docs/m5-architecture.md).)*
+Client-reported `played_ms`, `started_at`, and `source` are **untrusted client input** (`ended_at` is omitted in MVP). The backend applies basic sanity bounds (`0 <= played_ms <= track.duration_ms * 2`, published track check, meaningful-play threshold check), enforces a per-user `30/60s` sliding-window rate limit (`429`/`503` + `Retry-After`), uses server-generated `created_at` (never untrusted `started_at`) for `GET /me/recently-played` ordering and `played_at`, and enforces full canonical `(user_id, idempotency_key)` deduplication (`200` if identical `track_id`, `played_ms`, UTC `started_at`, and `source`; `409 idempotency_key_conflict` if any field differs). Events are strictly for **best-effort listening history ("Recently Played") and future recommendation signals**—never authoritative proof of playback (e.g., billing, royalties, or compliance audits). *(See finalized details in [m5-architecture.md](m5-architecture.md).)*
 
 ---
 
@@ -176,7 +176,7 @@ The FastAPI backend is structured as a **modular monolith** under `backend/app/`
 - **`modules/auth/`**: Registration, login (session + pre-auth-to-session CSRF context rotation), logout (revocation), `/auth/me`, `/auth/csrf`.
 - **`modules/users/`**: Profile read/update (`/users/me`).
 - **`modules/catalog/`**: Public read-only queries for home, tracks, albums, artists, genres; supports multi-artist album/track credits (`album_artists`, `track_artists`) and enforces `status = 'published'`.
-- **`modules/search/`**: Query normalization, `websearch_to_tsquery` + exact/prefix ranking, pagination, and transactional `search_vector` refresh helper.
+- **`modules/search/`**: Query normalization, `to_tsquery('simple', ...)` prefix queries + 4-tier exact/prefix/FTS ranking, pagination, and transactional `search_vector` refresh helper.
 - **`modules/playlists/`**: Playlist CRUD (`private` owner-only and `public` readable by UUID URL), add/remove tracks, transaction-safe positive-offset `PUT /order` with 1:1 track completeness check, owner-only write authorization.
 - **`modules/library/`**: Idempotent like/unlike and liked-tracks listing.
 - **`modules/playback/`**: Anonymous-capable rate-limited playback URL issuance for published tracks, best-effort play-event sanity validation (untrusted `played_ms`) + idempotency deduplication, recently played.
@@ -218,7 +218,7 @@ Paginated lists return `{ "items": [...], "page": 1, "page_size": 20, "total": 0
 | **Playback** | `POST /tracks/{id}/playback-url` | Public (Published Only, **CSRF-Exempt** + Origin + Rate Limit) | Non-mutating read-URL request: exempt from CSRF token, enforces strict `Origin`, `Content-Type: application/json`, and trusted-proxy-aware rate limit (`429`) -> `{ url, expires_at }` |
 | **Playback** | `POST /playback/events` | Listener | `{ track_id, idempotency_key, played_ms, started_at, source }` -> `201`/`200` (untrusted input; `409` on key/payload conflict; `30/60s` per-user RL) |
 | **Playback** | `GET /me/recently-played` | Listener | Paginated recent unique track history ordered by server `created_at DESC` |
-| **Media (Dev)** | `GET/HEAD /media/{object_key}` | Signed/Dev | Streams local file (`200`, `206`, `416`) |
+| **Media (Dev)** | `GET/HEAD /media/stream?key=...` | Signed/Dev | Streams local file (`200`, `206`, `416`) |
 | **Library** | `GET /me/liked-tracks`, `/ids` | Listener | Paginated liked tracks and liked track UUID list |
 | **Library** | `PUT/DELETE /me/liked-tracks/{id}` | Listener | Idempotent like (`204`) / unlike (`204`) |
 | **Playlists** | `GET /me/playlists`, `POST /playlists` | Listener | List owned playlists / create playlist (`201`) |
@@ -266,7 +266,7 @@ Paginated lists return `{ "items": [...], "page": 1, "page_size": 20, "total": 0
 - **Passwords:** Argon2id (`argon2-cffi`) with safe memory/time parameters; generic `"Invalid email or password"` error on failure.
 - **Sessions:** 256-bit `secrets.token_urlsafe(32)` in `HttpOnly`, `SameSite=Lax`, `Secure` (prod), `Path=/` cookie; SHA-256 hash in DB; rotated on login; revoked on logout.
 - **CSRF & CORS:** Rejects naive unsigned Double-Submit cookies.
-  - **Authenticated unsafe methods:** Require a **Session-Bound Synchronizer CSRF Token** tied to the active `session_id`.
+  - **Authenticated unsafe methods:** Require a **Signed Context-Bound Double-Submit CSRF Token** (`tuneflow_csrf` + `X-CSRF-Token`) HMAC-SHA256-bound to the active `session_id`.
   - **Pre-authentication unsafe methods (`/auth/login`, `/auth/register`):** Require a short-lived, `HttpOnly`, `Secure` (prod), `SameSite=Lax`, `Path=/`, **host-only** cookie (`tuneflow_preauth_nonce`) paired with an **HMAC-SHA256 CSRF token** (`{expires_at}.{hmac}`) bound to that nonce. Upon successful login/register, `tuneflow_preauth_nonce` is cleared and the CSRF context rotates to the new session-bound token.
   - **Public Playback Exception:** `POST /api/v1/tracks/{track_id}/playback-url` is non-mutating and **exempt from CSRF-token validation**, while still enforcing strict `Origin` validation, `Content-Type: application/json`, and rate limiting.
   - **Origin validation & CORS:** Strict `Origin`/`Referer` allowlist validation on all unsafe methods (including `/playback-url`), plus exact `FRONTEND_ORIGIN` in CORS (no `*` with credentials).
@@ -309,7 +309,7 @@ Paginated lists return `{ "items": [...], "page": 1, "page_size": 20, "total": 0
 
 ## 14. Milestone Implementation Roadmap
 
-*(Full details, files affected, acceptance criteria, and required tests in [implementation-roadmap.md](file:///Users/divyadesai/Desktop/TuneFlow/docs/implementation-roadmap.md).)*
+*(Full details, files affected, acceptance criteria, and required tests in [implementation-roadmap.md](implementation-roadmap.md).)*
 
 - **M0:** Foundation, Docker Compose Postgres, `/health/*`, CI skeleton.
 - **M1:** Core DB schema (`album_artists`, `track_artists`, explicit `IS NOT NULL` & non-empty `btrim` publication `CHECK`), seed script, public catalog APIs & browse UI.
@@ -325,12 +325,12 @@ Paginated lists return `{ "items": [...], "page": 1, "page_size": 20, "total": 0
 
 ## 15. Risk Register
 
-*(Full 13-item register in [risk-register.md](file:///Users/divyadesai/Desktop/TuneFlow/docs/risk-register.md).)*
+*(Full 13-item register in [risk-register.md](risk-register.md).)*
 
 Top 4 risks to watch:
 1. **R-01:** Signed R2 URL expiring during a long pause (mitigated by automatic transparent refresh + seek restore).
 2. **R-03:** R2 CORS / `Range` header mismatch in production (mitigated by explicit bucket CORS + M6 real-bucket test).
-3. **R-08:** Cross-origin cookie blocking or pre-auth/double-submit CSRF bypass (mitigated by same-site hosting + `tuneflow_preauth_nonce` HMAC pre-auth CSRF + session-bound synchronizer CSRF + strict `Origin` check).
+3. **R-08:** Cross-origin cookie blocking or pre-auth/double-submit CSRF bypass (mitigated by same-site hosting + `tuneflow_preauth_nonce` HMAC pre-auth CSRF + signed context-bound Double-Submit CSRF + strict `Origin` check).
 4. **R-11:** Corrupt MP3 frames, image decompression bombs, or upload spoofing (mitigated by MP3-only MVP + `HEAD` + ranged `GET` + **`ffprobe` + `ffmpeg` decode pass** + **Pillow** validation + `rejected` cleanup).
 
 ---

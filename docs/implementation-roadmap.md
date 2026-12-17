@@ -1,6 +1,6 @@
 # TuneFlow — Milestone Implementation Roadmap
 
-**Phase:** Active Implementation (M0–M4 Complete; M5 In Progress [M5.1 Complete, M5.2–M5.6 Pending]; M6–M8 Planned)
+**Phase:** Active Implementation (M0–M4 Complete; M5 In Progress [M5.1 & M5.2 Complete, M5.3–M5.6 Pending]; M6–M8 Planned)
 **Source of Truth:** [TuneFlow_Technical_Blueprint.md](TuneFlow_Technical_Blueprint.md)
 
 ---
@@ -12,7 +12,7 @@
 | **Catalog & Discovery** | Browse home, artists, albums, genres, tracks; draft/published/archived visibility | Curated editorial banners, personalized "Made For You" feeds |
 | **Search** | PostgreSQL Full-Text Search (`tsvector` + GIN) with prefix/exact ranking & pagination | `pg_trgm` typo tolerance (only if needed), semantic vector search (`pgvector`) |
 | **Audio Playback** | Persistent `<audio>` player across SPA navigation, **anonymous playback of published tracks** (non-mutating `/playback-url`: CSRF-exempt, strict `Origin` + JSON + rate limit), **MP3 (`audio/mpeg`)** MVP format, play/pause/seek/volume/mute, queue, shuffle, repeat (`off/all/one`), HTTP Range (`200`/`206`/`416`) | AAC/M4A (after cross-browser codec & container verification), gapless crossfade, equalizer, lyrics sync, lossless/FLAC transcoding, HLS/DASH |
-| **Authentication & Security** | Email/password register & login, Argon2id, opaque `HttpOnly` cookie sessions, **session-bound synchronizer CSRF** + **short-lived `HttpOnly` host-only pre-auth nonce cookie + HMAC token** (rotated on login) + strict `Origin` check, RBAC (`listener`/`admin`), single-worker/single-instance in-memory rate limiting with **`TRUSTED_PROXY_IPS`** allowlist | OAuth2/Social login (Google/GitHub), email verification, password reset via email, MFA, Redis/edge rate limiting |
+| **Authentication & Security** | Email/password register & login, Argon2id, opaque `HttpOnly` cookie sessions, **signed context-bound Double-Submit CSRF** (`tuneflow_csrf` + `X-CSRF-Token` bound to `session.id` or short-lived `HttpOnly` host-only `tuneflow_preauth_nonce`, rotated on login) + strict `Origin` check, RBAC (`listener`/`admin`), single-worker/single-instance in-memory rate limiting with **`TRUSTED_PROXY_IPS`** allowlist | OAuth2/Social login (Google/GitHub), email verification, password reset via email, MFA, Redis/edge rate limiting |
 | **Library & Playlists** | Like/unlike tracks, **private playlists** (owner-only), **public playlists accessible by UUID URL** (`/playlists/{id}`), playlist CRUD, add/remove/reorder tracks (no duplicates, positive-offset transaction), best-effort recently played history | Custom sharing slugs, public playlist discovery/browse feeds, playlist followers, collaborative playlists, saved albums |
 | **Media & Admin** | Local filesystem adapter + Cloudflare R2 direct presigned upload/download (MP3 audio <= 50 MB + artwork <= 5 MB), `HEAD` + ranged `GET` + **FFprobe + bounded FFmpeg decode pass** (audio) + **Pillow** (artwork dimensions & bomb check), `rejected` upload cleanup, non-empty HTTP/HTTPS license enforcement | Background audio transcoding worker (FFmpeg), waveform peak generation, automated loudness normalization |
 | **Recommendations / AI** | None in MVP (per Blueprint §1.3) | Audio embeddings (CLAP/Essentia), `pgvector` similarity, hybrid recommender with offline NDCG/Recall evaluation |
@@ -83,7 +83,7 @@ Build strictly one milestone at a time. Each milestone ends with passing tests, 
 - **Objective:** Deliver reliable MP3 audio playback across SPA route changes backed by a storage interface and local HTTP Byte-Range streaming.
 - **Scope:**
   - Backend `media` module: `MediaStorage` protocol/interface + `LocalStorage` adapter with strict path-traversal validation, configured for **MP3 (`audio/mpeg`)** as the MVP audio format.
-  - Streaming endpoint `GET /api/v1/media/{object_key}` (and `HEAD`) supporting full (`200`), single byte-range (`206 Partial Content`, `Content-Range`, `Accept-Ranges: bytes`), open-ended (`bytes=N-`), suffix (`bytes=-N`), and invalid range (`416 Range Not Satisfiable`) without loading files into RAM.
+  - Streaming endpoint `GET /api/v1/media/stream` (and `HEAD`, using signed `key`, `exp`, `m`, `sig` query parameters) supporting full (`200`), single byte-range (`206 Partial Content`, `Content-Range`, `Accept-Ranges: bytes`), open-ended (`bytes=N-`), suffix (`bytes=-N`), and invalid range (`416 Range Not Satisfiable`) without loading files into RAM.
   - `POST /api/v1/tracks/{track_id}/playback-url` accessible anonymously for **published** tracks, returning `{ url, expires_at }`. Because it is non-mutating, it is **exempt from CSRF-token validation**, while enforcing **strict `Origin` validation**, **`Content-Type: application/json`**, and per-IP/session **rate limiting** (only trusting forwarded IP headers from configured `TRUSTED_PROXY_IPS`).
   - Frontend: Zustand `playerStore` + single persistent `<audio>` element mounted in `AppShell`, `useAudioController` hook, bottom player bar (play/pause, seek bar, volume/mute, next/prev, shuffle, repeat `off/all/one`), and expired-URL/media-error recovery.
 - **Files / Modules Affected:**
@@ -155,8 +155,12 @@ Build strictly one milestone at a time. Each milestone ends with passing tests, 
 
 ---
 
-### Milestone M5 — Library, Playlists & Listening History *(In Progress — M5.1 Complete; M5.2 In Planning Review)*
+### Milestone M5 — Library, Playlists & Listening History *(In Progress — M5.1 & M5.2 Complete; M5.3–M5.6 Pending)*
 - **Planning Docs:** [m5-architecture.md](m5-architecture.md) · [m5-implementation-plan.md](m5-implementation-plan.md) (`M5.1`–`M5.6`)
+- **Stage Status (`main` @ `13e009e346f59086961cae6c3b480eb9d46fc2f6`):**
+  - **M5.1 *(Complete)*:** `f0c06f33e1a2117657529d637825ab54d37c5b8a` — `models/{library,playlist,playback}.py`, `0004_library_playlists_history.py`, `test_migrations.py`, `test_m5_schema_constraints.py`.
+  - **M5.2 *(Complete & Published)*:** `13e009e346f59086961cae6c3b480eb9d46fc2f6` (CI run `50045588748`) — `modules/library/*` (`GET /me/liked-tracks`, `GET /me/liked-tracks/ids`, `PUT`/`DELETE /me/liked-tracks/{track_id}`), `api/v1/router.py`, `tests/api/test_library_likes.py`.
+  - **M5.3–M5.6 *(Pending — Next Stage: M5.3)*:** `modules/playlists` (`M5.3`), `POST /playback/events` + `GET /me/recently-played` + `cleanup_play_events.py` (`M5.4`), frontend library/playlist/history views & player telemetry (`M5.5`), and Playwright `library.spec.ts` (`M5.6`).
 - **Objective:** Enable authenticated listeners to like tracks, manage ordered playlists with positive-offset transactions, and view best-effort recently played history.
 - **Scope:**
   - Alembic migration `0004_library_playlists_history.py` (`revision = "0004"`, `down_revision = "0003"`) for `playlists` (MVP omits `cover_key`), `playlist_tracks` (`CHECK (position >= 0)`, `UNIQUE(playlist_id, position)`), `liked_tracks`, and `play_events` (`UNIQUE(user_id, idempotency_key)`, `CHECK (played_ms >= 0)`, `created_at` authoritative timestamp; MVP omits `ended_at`).

@@ -1,8 +1,8 @@
 # TuneFlow — Architecture Decisions & Technology Evaluation
 
-**Phase:** Planning  
-**Status:** Proposed (Awaiting Approval)  
-**Source of Truth:** [TuneFlow_Technical_Blueprint.md](file:///Users/divyadesai/Desktop/TuneFlow/docs/TuneFlow_Technical_Blueprint.md)
+**Phase:** Historical Planning Baseline *(ADRs executed across M0–M5.2; see [implementation-roadmap.md](implementation-roadmap.md) for current milestone status)*  
+**Status:** Historical Record *(Approved at Planning; amended by M4/M5 specs where noted)*  
+**Source of Truth:** [TuneFlow_Technical_Blueprint.md](TuneFlow_Technical_Blueprint.md)
 
 ---
 
@@ -86,7 +86,7 @@ Each proposed technology is evaluated as **Appropriate**, **Unnecessarily Comple
 
 ### ADR-003: Opaque Server-Side Sessions + Context-Bound CSRF Protection
 - **Decision:** Store a 256-bit random token in an `HttpOnly` cookie and only its SHA-256 hash in PostgreSQL `sessions`. Protect unsafe methods (`POST`, `PUT`, `PATCH`, `DELETE`) using:
-  - **Authenticated requests:** **Session-Bound Synchronizer CSRF Tokens** tied to the active `session_id`.
+  - **Authenticated requests:** **Signed Context-Bound Double-Submit CSRF Tokens** (`tuneflow_csrf` cookie + `X-CSRF-Token` header via `CsrfService`, HMAC-SHA256-bound to the active `session_id`; supersedes the initial synchronizer-token phrasing).
   - **Pre-authentication requests (`/auth/login`, `/auth/register`):** A short-lived, `HttpOnly`, `Secure` (prod), `SameSite=Lax`, `Path=/`, **host-only** pre-auth nonce cookie paired with an **HMAC-SHA256 protected CSRF token** bound to that nonce and expiration timestamp. Upon login/register, the pre-auth nonce is cleared and the CSRF context rotates to the new session-bound token.
   - **All unsafe methods:** Paired with **strict `Origin`/`Referer` validation**.
   - **Public Playback Exception:** `POST /api/v1/tracks/{track_id}/playback-url` is non-mutating (issues a short-lived read URL without altering user/server state) and is **exempt from CSRF-token validation**, while still enforcing strict `Origin` validation, `Content-Type: application/json`, and rate limiting.

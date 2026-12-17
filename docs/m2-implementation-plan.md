@@ -1,14 +1,14 @@
 # TuneFlow — Milestone M2 Implementation Plan
 
 **Milestone:** M2 — Persistent Music Player & Local Audio Streaming
-**Phase:** Planning & Inspection (No M2 Code Written Yet)
-**Status:** Final Refined Plan (Ready for Approval)
+**Phase:** Historical Planning Snapshot *(Implemented on `main` @ `05e0a67`)*
+**Status:** Historical Record *(See [implementation-roadmap.md](implementation-roadmap.md) for current M0–M5.2 status)*
 **References:**
-- [architecture-review.md](file:///Users/divyadesai/Desktop/TuneFlow/docs/architecture-review.md)
-- [architecture-decisions.md](file:///Users/divyadesai/Desktop/TuneFlow/docs/architecture-decisions.md)
-- [implementation-roadmap.md](file:///Users/divyadesai/Desktop/TuneFlow/docs/implementation-roadmap.md)
-- [risk-register.md](file:///Users/divyadesai/Desktop/TuneFlow/docs/risk-register.md)
-- [m1-implementation-plan.md](file:///Users/divyadesai/Desktop/TuneFlow/docs/m1-implementation-plan.md)
+- [architecture-review.md](architecture-review.md)
+- [architecture-decisions.md](architecture-decisions.md)
+- [implementation-roadmap.md](implementation-roadmap.md)
+- [risk-register.md](risk-register.md)
+- [m1-implementation-plan.md](m1-implementation-plan.md)
 
 ---
 
