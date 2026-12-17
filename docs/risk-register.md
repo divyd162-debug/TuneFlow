@@ -1,6 +1,6 @@
 # TuneFlow — Risk Register & Engineering Challenges
 
-- **Phase:** Active Implementation (M0–M4 Complete; M5–M8 Planned)
+- **Phase:** Active Implementation (M0–M4 Complete; M5 In Progress [M5.1 Complete, M5.2–M5.6 Pending]; M6–M8 Planned)
 - **Status:** Living Risk Register
 - **Source of Truth:** [TuneFlow_Technical_Blueprint.md](TuneFlow_Technical_Blueprint.md)
 - **M4 & M5 Architecture & Planning Docs:** [releases/m4.md](releases/m4.md) · [m4-architecture.md](m4-architecture.md) · [m5-architecture.md](m5-architecture.md) · [m5-implementation-plan.md](m5-implementation-plan.md)

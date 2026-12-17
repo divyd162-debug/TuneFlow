@@ -1,8 +1,8 @@
 # TuneFlow — Milestone M5 Implementation Plan: Library, Playlists & Listening History
 
 **Milestone:** M5 — Library, Playlists & Listening History  
-**Baseline:** `main` @ `39dd72cfe5c07ec60dacc1aa1aad89034559c8fc`  
-**Status:** Planned (Awaiting Review & Approval; Zero Application Code Written)  
+**Baseline:** `main` @ `f0c06f33e1a2117657529d637825ab54d37c5b8a`
+**Status:** In Progress (`M5.1` Complete & Published; `M5.2` In Planning Review; `M5.3`–`M5.6` Pending)
 **Architecture Spec:** [m5-architecture.md](m5-architecture.md)  
 **References:**
 - [Implementation Roadmap](implementation-roadmap.md)
@@ -13,23 +13,23 @@
 
 ---
 
-## 1. Repository Inspection Baseline (`39dd72cfe5c07ec60dacc1aa1aad89034559c8fc`)
+## 1. Repository Inspection Baseline (`f0c06f33e1a2117657529d637825ab54d37c5b8a`)
 
-Verified directly against `/Users/divyadesai/Desktop/TuneFlow` prior to planning:
+Verified directly against `/Users/divyadesai/Desktop/TuneFlow` at M5.2 planning start:
 
 1. **Git & Remote State:**
    - Branch: `main`, tracking `origin/main` (`https://github.com/divyd162-debug/TuneFlow.git`), clean working tree (`nothing to commit`), up to date with `origin/main`.
-   - `HEAD`: `39dd72cfe5c07ec60dacc1aa1aad89034559c8fc` (`docs(release): reconcile M4 security configuration and closure status`).
+   - `HEAD`: `f0c06f33e1a2117657529d637825ab54d37c5b8a` (`feat(db): add M5 library, playlist, and play_events models and migration 0004`).
 2. **Alembic & Models (`backend/alembic/`, `backend/app/models/`):**
-   - Current linear Alembic chain: `0001_initial_catalog.py` -> `0002_search_vectors.py` -> `0003_auth_constraints.py` (`0003 (head)`).
+   - Current linear Alembic chain: `0001_initial_catalog.py` -> `0002_search_vectors.py` -> `0003_auth_constraints.py` -> `0004_library_playlists_history.py` (`0004 (head)`).
    - `backend/alembic/env.py` imports `app.models` and compares against `Base.metadata` (`NAMING_CONVENTION` in `backend/app/core/database.py`).
-   - `backend/app/models/__init__.py` exports `Album`, `AlbumArtist`, `Artist`, `Genre`, `Session`, `Track`, `TrackArtist`, `TrackGenre`, `User`. No M5 models exist yet.
-   - `backend/tests/integration/test_migrations.py` verifies `upgrade("head") -> downgrade("base") -> upgrade("head")` from an empty `tuneflow_test` database and asserts `EXPECTED_TABLES`.
+   - `backend/app/models/__init__.py` exports `Album`, `AlbumArtist`, `Artist`, `Genre`, `LikedTrack`, `PlayEvent`, `Playlist`, `PlaylistTrack`, `Session`, `Track`, `TrackArtist`, `TrackGenre`, `User` (with M5.1 models in `models/library.py`, `models/playlist.py`, and `models/playback.py`, all using `lazy="raise"`).
+   - `backend/tests/integration/test_migrations.py` (`base -> 0001 -> 0002 -> 0003 -> 0004 -> 0003 -> 0004 -> base -> 0004`) and `backend/tests/integration/test_m5_schema_constraints.py` verify the `0004` tables, constraints, indexes, and cascades against PostgreSQL 16.
 3. **Backend Modules (`backend/app/modules/`, `backend/app/core/`):**
-   - `auth`: `dependencies.py` already provides `get_optional_auth_context`, `get_current_user`, `require_admin`, `require_origin_and_referer`, and `require_csrf`.
-   - `catalog`: `CatalogRepository` provides `get_published_track`, `list_published_tracks`, and eager-loading patterns (`selectinload` for `album`, `artist_credits`, `track_genres`); `catalog/service.py` exports `map_track_summary`; `catalog/schemas.py` exports `PaginatedResponse[T]` and `TrackSummary`.
-   - `playback`: `router.py` exposes `POST /tracks/{track_id}/playback-url` (CSRF-exempt, `validate_origin_and_referer`, `_validate_json_request_body`, `SlidingWindowRateLimiter`). `core/rate_limit.py` `compute_limiter_bucket_budgets()` partitions `RATE_LIMIT_MAX_TOTAL_BUCKETS = 20_000` across 6 limiters (`login_ip`, `login_acct`, `register_ip`, `logout_ip`, `csrf_ip`, `playback_ip`).
-   - `api/v1/router.py` mounts `health`, `auth`, `users`, `catalog`, `media`, `playback`, `search`.
+   - `auth`: `dependencies.py` already provides `get_optional_auth_context`, `get_current_user`, `require_admin`, `require_origin_and_referer`, and `require_csrf` (which accepts both session-bound `"s"` tokens and pre-auth `tuneflow_preauth_nonce` `"p"` tokens).
+   - `catalog`: `CatalogRepository` provides `get_published_track`, `list_published_tracks`, and eager-loading patterns (`selectinload` for `album`, `artist_credits -> artist`, `track_genres -> genre`); `catalog/service.py` exports `map_track_summary`; `catalog/schemas.py` exports `PaginatedResponse[T]` and `TrackSummary`.
+   - `playback`: `router.py` exposes `POST /tracks/{track_id}/playback-url` (CSRF-exempt, `validate_origin_and_referer`, `_validate_json_request_body`, `SlidingWindowRateLimiter`). `core/rate_limit.py` `compute_limiter_bucket_budgets()` partitions `RATE_LIMIT_MAX_TOTAL_BUCKETS = 20_000` across 6 M4 limiters (`login_ip`, `login_acct`, `register_ip`, `logout_ip`, `csrf_ip`, `playback_ip`); adding the 7th limiter (`playback_events`) stays deferred to **M5.4**.
+   - `api/v1/router.py` mounts `health`, `auth`, `users`, `catalog`, `media`, `playback`, `search` (no `library` router yet).
 4. **Frontend (`frontend/src/`):**
    - `app/routes.tsx`: `/library` is currently a public `<PlaceholderRoute title="Your Library" />`; `/account` is wrapped in `<ProtectedRoute>`. No `/liked`, `/recently-played`, or `/playlist/:playlistId` routes exist.
    - `app/AppShell.tsx`: Desktop sidebar has Home (`/`), Search (`/search`), Library (`/library`); mobile header has Home, Search, and Auth controls; `<PlayerBar />` mounts in `<footer>` outside `<Outlet />`.
@@ -58,7 +58,7 @@ Verified directly against `/Users/divyadesai/Desktop/TuneFlow` prior to planning
 | **`playlist_tracks.added_by`** | Resolved | **Keep nullable `UUID` (`ON DELETE SET NULL`)** | Aligns with `architecture-review.md` §6.1; populated with `current_user.id` in M5 without needing a future breaking migration. |
 | **Private playlist non-owner response** | Resolved | **`404 playlist_not_found`** | Non-disclosing (identical to missing UUID). Public playlist non-owner writes return `403 playlist_forbidden`. |
 | **Playlist overflow policy** | Resolved | **`409 playlist_position_space_exhausted`** | Pre-check `max_pos > (INT4_MAX - 1) // 2` (`1_073_741_823`) before reorder and `next_pos > 1_073_741_823` before append. |
-| **`GET /me/liked-tracks/ids`** | Resolved | **Include lightweight ID endpoint** | Enables `TrackRow` heart buttons across Home, Search, Album, Artist, Playlist, and Recently Played without fetching full paginated pages. |
+| **`GET /me/liked-tracks/ids`** | Resolved | **Include lightweight ID endpoint (`track_id ASC`)** | Enables `TrackRow` heart buttons across Home, Search, Album, Artist, Playlist, and Recently Played without fetching full paginated pages; ordered by ascending UUID (`LikedTrack.track_id.asc()`) for deterministic responses and tests. |
 | **`GET /me/recently-played` duplicates** | Resolved | **Collapse to latest play per `track_id`** | Raw rows stay in `play_events` for analytics; UI shows distinct tracks ordered by server `created_at DESC, id DESC`. |
 | **Like & playlist cache strategy** | Resolved | **Invalidation-based + `setQueryData` from responses** | Simpler and race-free on `401`/`403`/`404`/`409` vs optimistic rollback; buttons disabled while `isPending`. |
 | **Playlist reorder UX** | Resolved | **Move Up / Move Down buttons per track** | Keyboard-accessible, ARIA-friendly, and deterministic in Playwright vs HTML5 drag-and-drop. |
@@ -72,7 +72,8 @@ Execute strictly one stage at a time. Each stage ends with passing checks, clean
 
 ---
 
-### Stage M5.1 — Database Architecture, Models & Migration (`0004`)
+### Stage M5.1 — Database Architecture, Models & Migration (`0004`) *(Completed & Published @ `f0c06f3`)*
+- **Status:** **Completed & Published** in commit `f0c06f33e1a2117657529d637825ab54d37c5b8a` (CI run `50032322345` green across all 4 jobs).
 - **Objective:** Define SQLAlchemy 2.0 ORM models (`Playlist`, `PlaylistTrack`, `LikedTrack`, `PlayEvent`), create reversible Alembic migration `0004_library_playlists_history.py`, and verify all constraints, foreign keys, indexes, and `alembic check` against PostgreSQL 16.
 - **Dependencies:** M4 baseline (`0003` head).
 - **Files / Modules Affected:**
@@ -105,38 +106,65 @@ Execute strictly one stage at a time. Each stage ends with passing checks, clean
 
 ---
 
-### Stage M5.2 — Liked Tracks & Personal Library Backend (`modules/library`)
-- **Objective:** Implement idempotent track liking/unliking and paginated liked-tracks retrieval scoped strictly to the authenticated session user and published tracks.
-- **Dependencies:** M5.1 (`liked_tracks` table), M4 (`auth/dependencies.py`), M1 (`catalog/repository.py`, `catalog/service.py`).
+### Stage M5.2 — Liked Tracks & Personal Library Backend (`modules/library`) *(In Planning Review)*
+- **Objective:** Implement idempotent track liking/unliking and paginated liked-tracks retrieval scoped strictly to the authenticated session user and published tracks, without touching playlists, playback events, rate limiters, migrations, or frontend code.
+- **Dependencies:** M5.1 (`liked_tracks` table in `models/library.py` & migration `0004`), M4 (`auth/dependencies.py`), M1 (`catalog/repository.py`, `catalog/service.py`, `catalog/schemas.py`).
 - **Files / Modules Affected:**
   - Create `backend/app/modules/library/__init__.py`
   - Create `backend/app/modules/library/schemas.py` (`LikedTrackItem`, `LikedTrackIdsResponse`)
   - Create `backend/app/modules/library/repository.py` (`LibraryRepository`)
   - Create `backend/app/modules/library/service.py` (`LibraryService`)
   - Create `backend/app/modules/library/router.py` (`GET /me/liked-tracks`, `GET /me/liked-tracks/ids`, `PUT /me/liked-tracks/{track_id}`, `DELETE /me/liked-tracks/{track_id}`)
-  - Update `backend/app/api/v1/router.py` (mount `library_router`)
+  - Update `backend/app/api/v1/router.py` (mount `library_router` only)
   - Create `backend/tests/api/test_library_likes.py`
 - **Implementation Order:**
-  1. Define Pydantic schemas reusing `TrackSummary` and `PaginatedResponse[LikedTrackItem]`.
+  1. Define Pydantic schemas in `modules/library/schemas.py`: `LikedTrackItem(track: TrackSummary, liked_at: datetime)` (reusing `PaginatedResponse[LikedTrackItem]` and `TrackSummary` from `catalog/schemas.py`) and `LikedTrackIdsResponse(track_ids: list[uuid.UUID])`.
   2. Implement `LibraryRepository`:
-     - `like_track`: PostgreSQL `pg_insert(LikedTrack).values(...).on_conflict_do_nothing(index_elements=["user_id", "track_id"])`.
-     - `unlike_track`: `delete(LikedTrack).where(LikedTrack.user_id == user_id, LikedTrack.track_id == track_id)`.
-     - `list_liked_tracks`: join `Track` (`Track.status == "published"`) with `selectinload` for `album`, `artist_credits`, `track_genres`, ordered by `LikedTrack.created_at.desc(), LikedTrack.track_id.asc()`, returning `(rows, total)`.
-     - `list_liked_track_ids`: `SELECT liked_tracks.track_id FROM liked_tracks JOIN tracks ON ... WHERE user_id = :uid AND tracks.status = 'published'`.
-  3. Implement `LibraryService`: validate track is published via `CatalogRepository.get_published_track(track_id)` on `PUT` (`404 track_not_found` otherwise); map rows with `map_track_summary`.
-  4. Implement `router.py` with `get_current_user` (setting `Cache-Control: private, no-store`) on `GET`s and `require_origin_and_referer` + `require_csrf` + `get_current_user` on `PUT`/`DELETE`. Declare `/me/liked-tracks/ids` before `/me/liked-tracks/{track_id}`.
-  5. Mount `library_router` in `api/v1/router.py` and write API/concurrency tests.
-- **Tests Required (`test_library_likes.py`):**
-  - Unauthenticated `GET`/`PUT`/`DELETE` -> `401`.
-  - Missing/invalid CSRF or untrusted `Origin` on `PUT`/`DELETE` -> `403`.
-  - `PUT` valid published track -> `204`; repeated `PUT` -> `204` (idempotent, 1 row in DB).
-  - Concurrent `PUT` (`asyncio.gather` across two requests for same user/track) -> both `204`, zero `500`, 1 row in DB.
-  - `PUT` draft, archived, or nonexistent track -> `404 track_not_found`.
-  - `DELETE` liked track -> `204`; repeated `DELETE` -> `204`; `DELETE` on archived/unpublished liked track still succeeds (`204`).
-  - `GET /me/liked-tracks` pagination (`page`, `page_size`), ordering (`created_at DESC`), and exclusion of draft/archived tracks; cross-user isolation (User A's likes invisible to User B); client-supplied `user_id` ignored/rejected.
-  - `GET /me/liked-tracks/ids` returns only current user's published liked track UUIDs.
+     - `like_track(user_id, track_id)`: PostgreSQL `pg_insert(LikedTrack).values(user_id=user_id, track_id=track_id).on_conflict_do_nothing(index_elements=["user_id", "track_id"])`.
+     - `unlike_track(user_id, track_id)`: `delete(LikedTrack).where(LikedTrack.user_id == user_id, LikedTrack.track_id == track_id)` (no track status check so stale likes on archived/unpublished tracks can be removed cleanly).
+     - `list_liked_tracks(user_id, page, page_size)`: select `LikedTrack` joined with `LikedTrack.track`, filtered by `LikedTrack.user_id == user_id` and `Track.status == "published"`. Because `LikedTrack.track` and nested `Track` relationships (`album`, `artist_credits -> artist`, `track_genres -> genre`) enforce `lazy="raise"`, chain eager loads through `LikedTrack.track`:
+       - `selectinload(LikedTrack.track).selectinload(Track.album)`
+       - `selectinload(LikedTrack.track).selectinload(Track.artist_credits).selectinload(TrackArtist.artist)`
+       - `selectinload(LikedTrack.track).selectinload(Track.track_genres).selectinload(TrackGenre.genre)`
+       Order by `LikedTrack.created_at.desc(), LikedTrack.track_id.asc()`, paginate via `(page - 1) * page_size` / `.limit(page_size)`, and run the `SELECT count(*)` query with the **exact same** `(LikedTrack.user_id == user_id, Track.status == "published")` join filters, returning `(rows: list[LikedTrack], total: int)`.
+     - `list_liked_track_ids(user_id)`: `select(LikedTrack.track_id).join(LikedTrack.track).where(LikedTrack.user_id == user_id, Track.status == "published").order_by(LikedTrack.track_id.asc())` (deterministic ascending UUID order; zero `TrackSummary` joins/serialization).
+  3. Implement `LibraryService`:
+     - Inject `session`, `LibraryRepository`, and `CatalogRepository`.
+     - On `like_track`: validate target via `CatalogRepository.get_published_track(track_id)`; raise `AppError(404, "track_not_found", "Track not found")` if absent, draft, or archived; otherwise call `repository.like_track(user_id, track_id)` and commit.
+     - On `unlike_track`: call `repository.unlike_track(user_id, track_id)` directly and commit.
+     - On `list_liked_tracks`: map each loaded `LikedTrack` via `LikedTrackItem(track=map_track_summary(row.track), liked_at=row.created_at)` into `PaginatedResponse[LikedTrackItem]`.
+     - On `list_liked_track_ids`: return `LikedTrackIdsResponse(track_ids=await repository.list_liked_track_ids(user_id))`.
+  4. Implement `router.py`:
+     - `GET /me/liked-tracks` (`page: Annotated[int, Query(ge=1)] = 1`, `page_size: Annotated[int, Query(ge=1, le=50)] = 20`) and `GET /me/liked-tracks/ids`: depend on `get_current_user`, derive `user_id` exclusively from `current_user.id`, and set `Cache-Control: private, no-store` and `Pragma: no-cache` directly on the injected `Response` inside each route handler (**Option A: `200 OK` responses only**). Because FastAPI evaluates `get_current_user` (`401 AppError`) and query validation (`422 RequestValidationError`) prior to the handler and `core/errors.py` builds a fresh `JSONResponse` on exceptions, `401` and `422` retain standard non-disclosing error responses without modifying `main.py`, `core/errors.py`, shared `get_current_user`, or any unrelated route. Declare `/me/liked-tracks/ids` before `/me/liked-tracks/{track_id}`.
+     - `PUT /me/liked-tracks/{track_id}` and `DELETE /me/liked-tracks/{track_id}`: return `204 No Content`, derive `user_id` exclusively from `current_user.id`, and list dependencies in exact order `require_origin_and_referer`, `require_csrf`, `get_current_user` (missing/bad `Origin` or missing/invalid CSRF -> `403`; anonymous request with valid pre-auth CSRF context -> `401`; authenticated + valid Origin/CSRF -> proceeds).
+  5. Mount `library_router` in `backend/app/api/v1/router.py` and write `backend/tests/api/test_library_likes.py`.
+- **Tests Required (`backend/tests/api/test_library_likes.py`):**
+  - **Authentication, Security & Response Caching Headers:**
+    - Anonymous `GET /me/liked-tracks` and `GET /me/liked-tracks/ids` -> `401` (`ErrorResponse` with `code == "unauthenticated"`, standard error response; `Cache-Control: private, no-store` / `Pragma: no-cache` not required on `401` under Option A).
+    - Anonymous `PUT`/`DELETE` with valid `Origin` + pre-auth CSRF headers (`_csrf_headers`) but no authenticated session -> `401`.
+    - Missing/invalid CSRF header/cookie or untrusted `Origin` on `PUT`/`DELETE` -> `403` (even with or without session).
+    - Authenticated `200 OK` on **both** `GET /me/liked-tracks` and `GET /me/liked-tracks/ids` explicitly asserts exact header values `headers["cache-control"] == "private, no-store"` and `headers["pragma"] == "no-cache"`.
+    - Invalid pagination query parameters on `GET /me/liked-tracks` (`page=0`, `page_size=0`, `page_size=51`) -> `422` (`ErrorResponse` with `code == "validation_error"`, standard error response without requiring Option A `200`-only no-store headers; verify error contract and request ID remain intact).
+    - Neither mutations nor list endpoints trust a caller-supplied `user_id` (e.g., `?user_id=<other_uuid>` leaves session scope intact; no request body accepted on `PUT`/`DELETE`).
+  - **Like Behavior (`PUT`):**
+    - First `PUT` on published track -> `204`; repeated `PUT` -> `204` (idempotent, exactly 1 `liked_tracks` row).
+    - Concurrent duplicate `PUT` via `asyncio.gather` using separate `create_app()` + `async_sessionmaker(db_engine)` + `httpx.AsyncClient` instances (matching `test_auth_and_users.py`; never sharing a single `AsyncSession` concurrently) -> both `204`, zero `500`, exactly 1 row in DB.
+    - `PUT` on draft, archived, or nonexistent track -> `404 track_not_found`.
+  - **Unlike Behavior (`DELETE`):**
+    - Existing like deleted -> `204`; repeated `DELETE` -> `204`.
+    - `DELETE` on a stale like whose track has since become `archived` or `draft` still returns `204` and deletes the row.
+    - Deleting another user's liked `track_id` returns `204` and leaves the other user's row intact.
+  - **List Behavior (`GET /me/liked-tracks`):**
+    - Default `page=1`, `page_size=20`; validation errors (`page=0`, `page_size=0`, `page_size=51`) -> `422 validation_error` (asserting `ErrorResponse` body + `request_id`).
+    - Accurate paginated `items` and `total` count with draft/archived liked tracks excluded from both rows and `total`.
+    - Deterministic ordering (`created_at DESC, track_id ASC`), including explicit equal-timestamp tie-breaking.
+    - Cross-user isolation (User A's likes invisible to User B; `?user_id=<UserA>` ignored).
+    - Empty library (`items=[]`, `total=0`) and out-of-range page (`page=99` -> `items=[]` with accurate `total`, consistent with catalog/search pagination).
+  - **IDs Endpoint (`GET /me/liked-tracks/ids`):**
+    - Returns only `current_user.id`'s published track UUIDs in deterministic ascending UUID order (`track_id ASC`), excluding draft/archived tracks.
 - **Acceptance Criteria:**
-  - `ruff`, `mypy app`, and full `pytest` suite pass on PostgreSQL 16.
+  - `ruff check .`, `ruff format --check .`, `mypy app`, and full PostgreSQL 16 `pytest` suite (including M0–M4 and M5.1 suites) pass cleanly.
+  - Zero playlist, playback-event, frontend, rate-limit, or migration `0004` changes introduced.
 - **Failure & Rollback Considerations:**
   - Self-contained `modules/library/` + single router line in `api/v1/router.py`. Safe to revert cleanly.
 - **Commit Boundary:** `feat(library): implement liked tracks backend endpoints and tests`
@@ -325,6 +353,6 @@ Execute strictly one stage at a time. Each stage ends with passing checks, clean
 |---|---|---|
 | **Backend Lint & Types** | `ruff check .`, `ruff format --check .`, `mypy app` | Strict typing & formatting across new `models/`, `modules/{library,playlists,playback}/`, `scripts/cleanup_play_events.py` |
 | **Migrations & DB** | `alembic upgrade head && alembic check`, `test_migrations.py`, `test_m5_schema_constraints.py` | `base -> 0004 -> base -> 0004`, constraint `IntegrityError`s, FKs, `alembic check` clean |
-| **Backend API & Security** | `pytest` (`test_library_likes.py`, `test_playlists.py`, `test_playlist_reorder_concurrency.py`, `test_playback_events.py`, + M0–M4 regression) | Idempotency (full canonical `409` conflict checks), concurrency (`users` quota `FOR UPDATE` + playlist `FOR UPDATE`), `409 playlist_position_space_exhausted` boundary, positive-offset invariants & rollback, private `404` vs public `403`, `Cache-Control: private, no-store` + `Pragma: no-cache` on every `GET /playlists/{id}` response (`200` and `404`) and `GET /me/*` responses, CSRF/Origin, untrusted `played_ms` bounds, per-user `429`/`503` rate limits, M2 `/playback-url` regression |
+| **Backend API & Security** | `pytest` (`test_library_likes.py`, `test_playlists.py`, `test_playlist_reorder_concurrency.py`, `test_playback_events.py`, + M0–M4 regression) | Idempotency (full canonical `409` conflict checks), concurrency (`users` quota `FOR UPDATE` + playlist `FOR UPDATE`), `409 playlist_position_space_exhausted` boundary, positive-offset invariants & rollback, private `404` vs public `403`, `Cache-Control: private, no-store` + `Pragma: no-cache` on every `GET /playlists/{id}` response (`200` and `404`) and on `200 OK` responses of `GET /me/*` endpoints (plus `401`/`422` standard error assertions), CSRF/Origin, untrusted `played_ms` bounds, per-user `429`/`503` rate limits, M2 `/playback-url` regression |
 | **Frontend Static & Unit** | `npm run typecheck`, `npm run lint`, `npm test`, `npm run build` | Likes, library/playlist/history states, reorder UI, cache invalidation, `clearAuthState` cache privacy & account-switch public `is_owner` refresh, `useAudioController` `Map<userId, Set<AbortController>>` multi-request cancellation, `5xx`/`Retry-After` vs permanent `4xx` retry policy & User A -> logout -> User B isolation |
 | **Browser E2E** | `npx playwright test` (`e2e` & `e2e-subdomain`) | Full persistence across reload, anonymous public UUID playlist, cross-user isolation, recently played, uninterrupted SPA audio |

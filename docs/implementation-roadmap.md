@@ -1,6 +1,6 @@
 # TuneFlow — Milestone Implementation Roadmap
 
-**Phase:** Active Implementation (M0–M4 Complete; M5–M8 Planned)
+**Phase:** Active Implementation (M0–M4 Complete; M5 In Progress [M5.1 Complete, M5.2–M5.6 Pending]; M6–M8 Planned)
 **Source of Truth:** [TuneFlow_Technical_Blueprint.md](TuneFlow_Technical_Blueprint.md)
 
 ---
@@ -155,7 +155,7 @@ Build strictly one milestone at a time. Each milestone ends with passing tests, 
 
 ---
 
-### Milestone M5 — Library, Playlists & Listening History *(Planned)*
+### Milestone M5 — Library, Playlists & Listening History *(In Progress — M5.1 Complete; M5.2 In Planning Review)*
 - **Planning Docs:** [m5-architecture.md](m5-architecture.md) · [m5-implementation-plan.md](m5-implementation-plan.md) (`M5.1`–`M5.6`)
 - **Objective:** Enable authenticated listeners to like tracks, manage ordered playlists with positive-offset transactions, and view best-effort recently played history.
 - **Scope:**
