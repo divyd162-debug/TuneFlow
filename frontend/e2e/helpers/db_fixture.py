@@ -8,9 +8,11 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from argon2 import PasswordHasher, Type
 from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BACKEND_DIR = REPO_ROOT / "backend"
@@ -18,13 +20,110 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 DEFAULT_DB_URL = "postgresql+psycopg://tuneflow:tuneflow_dev@localhost:5433/tuneflow_test"
+_SUPPORTED_PG_SCHEMES = frozenset({"postgresql", "postgresql+psycopg"})
+_DISALLOWED_QUERY_PARAMS = frozenset({"dbname", "service"})
+
+
+def _validate_and_normalize_db_url(raw_url: str) -> str:
+    """Validate a PostgreSQL URL structurally and enforce a '*_test' database name."""
+    if not raw_url or any(ch.isspace() for ch in raw_url):
+        raise RuntimeError(
+            "Refusing E2E database operation: database URL is missing or malformed; "
+            "expected a PostgreSQL URL targeting a '*_test' database."
+        )
+
+    try:
+        split_url = urlsplit(raw_url)
+    except ValueError:
+        raise RuntimeError(
+            "Refusing E2E database operation: malformed database URL; "
+            "expected a PostgreSQL URL targeting a '*_test' database."
+        ) from None
+
+    scheme = split_url.scheme.lower()
+    if scheme not in _SUPPORTED_PG_SCHEMES:
+        raise RuntimeError(
+            f"Refusing E2E database operation: unsupported database scheme '{scheme}'; "
+            "only PostgreSQL URLs targeting a '*_test' database are allowed."
+        )
+    if not raw_url.lower().startswith(f"{scheme}://"):
+        raise RuntimeError(
+            "Refusing E2E database operation: malformed database URL; "
+            "expected a PostgreSQL URL targeting a '*_test' database."
+        )
+    if split_url.fragment:
+        raise RuntimeError(
+            "Refusing E2E database operation: URL fragments are not permitted; "
+            "specify a PostgreSQL '*_test' database name cleanly in the URL path."
+        )
+
+    try:
+        _ = split_url.port
+    except ValueError:
+        raise RuntimeError(
+            "Refusing E2E database operation: malformed port in database URL; "
+            "expected a PostgreSQL URL targeting a '*_test' database."
+        ) from None
+
+    normalized = raw_url
+    if scheme == "postgresql":
+        normalized = f"postgresql+psycopg://{raw_url.split('://', 1)[1]}"
+
+    try:
+        parsed = make_url(normalized)
+    except Exception:
+        raise RuntimeError(
+            "Refusing E2E database operation: unable to parse PostgreSQL URL; "
+            "expected a valid URL targeting a '*_test' database."
+        ) from None
+
+    if parsed.drivername != "postgresql+psycopg":
+        raise RuntimeError(
+            "Refusing E2E database operation: unsupported PostgreSQL driver; "
+            "only 'postgresql' and 'postgresql+psycopg' are supported."
+        )
+    if parsed.port is not None and not parsed.host:
+        raise RuntimeError(
+            "Refusing E2E database operation: database URL specifies a port without a host; "
+            "E2E operations require a valid PostgreSQL '*_test' database URL."
+        )
+    if any(key.lower() in _DISALLOWED_QUERY_PARAMS for key in parsed.query):
+        raise RuntimeError(
+            "Refusing E2E database operation: query parameter overriding database target "
+            "is not allowed; specify a '*_test' database name directly in the URL path."
+        )
+
+    if not split_url.path.startswith("/"):
+        raise RuntimeError(
+            "Refusing E2E database operation: missing database name in URL; "
+            "E2E operations require a database name ending in '_test'."
+        )
+    raw_path = split_url.path[1:]
+    if not raw_path or "/" in raw_path:
+        raise RuntimeError(
+            "Refusing E2E database operation: invalid or missing database name in URL; "
+            "E2E operations require a single database name ending in '_test'."
+        )
+
+    db_name = parsed.database
+    if not db_name or any(bad in db_name for bad in ("/", "\\", "#", "?", "\x00")):
+        raise RuntimeError(
+            "Refusing E2E database operation: invalid or missing database name in URL; "
+            "E2E operations require a database name ending in '_test'."
+        )
+    if not db_name.endswith("_test") or len(db_name) <= len("_test"):
+        raise RuntimeError(
+            f"Refusing E2E database operation against non-test database '{db_name}'. "
+            "E2E operations require a database name ending in '_test' "
+            "(such as 'tuneflow_test')."
+        )
+
+    return normalized
 
 
 def _get_sync_db_url() -> str:
     raw = os.environ.get("E2E_DATABASE_URL") or os.environ.get("DATABASE_URL") or DEFAULT_DB_URL
-    if raw.startswith("postgresql://"):
-        raw = raw.replace("postgresql://", "postgresql+psycopg://", 1)
-    return raw
+    return _validate_and_normalize_db_url(raw)
 
 
 def _hash_password(password: str) -> str:
@@ -40,6 +139,7 @@ def _hash_password(password: str) -> str:
 
 
 def _seed_user(payload: dict[str, Any]) -> dict[str, Any]:
+    db_url = _get_sync_db_url()
     email = str(payload["email"]).strip().lower()
     password = str(payload["password"])
     display_name = str(payload["display_name"]).strip()
@@ -50,7 +150,7 @@ def _seed_user(payload: dict[str, Any]) -> dict[str, Any]:
     password_hash = _hash_password(password)
     now = datetime.now(UTC)
 
-    engine = create_engine(_get_sync_db_url())
+    engine = create_engine(db_url)
     try:
         with engine.begin() as conn:
             existing = conn.execute(
@@ -113,9 +213,10 @@ def _seed_user(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _revoke_sessions(payload: dict[str, Any]) -> dict[str, Any]:
+    db_url = _get_sync_db_url()
     email = str(payload["email"]).strip().lower()
     now = datetime.now(UTC)
-    engine = create_engine(_get_sync_db_url())
+    engine = create_engine(db_url)
     try:
         with engine.begin() as conn:
             result = conn.execute(
@@ -135,8 +236,9 @@ def _revoke_sessions(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _get_user_record(payload: dict[str, Any]) -> dict[str, Any]:
+    db_url = _get_sync_db_url()
     email = str(payload["email"]).strip().lower()
-    engine = create_engine(_get_sync_db_url())
+    engine = create_engine(db_url)
     try:
         with engine.begin() as conn:
             user_row = conn.execute(
@@ -184,6 +286,7 @@ def _get_user_record(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _verify_rbac_dependency(payload: dict[str, Any]) -> dict[str, Any]:
     """Verify server-side require_admin dependency against real User models loaded from DB."""
+    db_url = _get_sync_db_url()
     from app.core.errors import AppError
     from app.models.user import User
     from app.modules.auth.dependencies import require_admin
@@ -191,7 +294,7 @@ def _verify_rbac_dependency(payload: dict[str, Any]) -> dict[str, Any]:
     listener_email = str(payload["listener_email"]).strip().lower()
     admin_email = str(payload["admin_email"]).strip().lower()
 
-    engine = create_engine(_get_sync_db_url())
+    engine = create_engine(db_url)
     try:
         with engine.begin() as conn:
             rows = conn.execute(
