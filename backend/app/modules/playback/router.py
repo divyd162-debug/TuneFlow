@@ -13,6 +13,7 @@ from app.core.rate_limit import (
     build_rate_limit_busy_response,
     build_rate_limit_response,
     compute_limiter_bucket_budgets,
+    normalize_rate_limit_ip,
     resolve_client_ip,
 )
 from app.core.security import validate_origin_and_referer
@@ -98,7 +99,7 @@ async def create_playback_url(
     validate_origin_and_referer(request, settings.frontend_origin)
     await _validate_json_request_body(request)
 
-    client_ip = resolve_client_ip(request, settings.trusted_proxy_ips)
+    client_ip = normalize_rate_limit_ip(resolve_client_ip(request, settings.trusted_proxy_ips))
     decision = await limiter.check(client_ip)
     if not decision.allowed:
         if decision.capacity_exhausted:

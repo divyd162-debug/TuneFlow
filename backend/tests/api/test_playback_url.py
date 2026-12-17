@@ -5,6 +5,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -224,3 +225,111 @@ async def test_playback_url_rate_limit_returns_429_with_retry_after(
     assert limited.status_code == 429
     assert int(limited.headers["Retry-After"]) >= 1
     assert limited.json()["error"]["code"] == "rate_limit_exceeded"
+
+
+async def test_playback_url_rate_limit_groups_ipv6_by_64_and_isolates_prefixes(
+    app: FastAPI,
+    db_session: AsyncSession,
+    db_client: httpx.AsyncClient,
+    playback_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PLAYBACK_RATE_LIMIT_PER_MINUTE", "2")
+    get_settings.cache_clear()
+    await seed_catalog(db_session, verify_media=False)
+    endpoint = f"/api/v1/tracks/{_id('track:1')}/playback-url"
+    base_headers = {"Content-Type": "application/json"}
+
+    # Two distinct IPv6 addresses in the same /64 consume the same bucket
+    for addr in ("2001:db8:abcd:1234::1", "2001:db8:abcd:1234:ffff::99"):
+        resp = await db_client.post(
+            endpoint,
+            headers={**base_headers, "X-Forwarded-For": addr},
+        )
+        assert resp.status_code == 200
+
+    # A third address in the same /64 is rate-limited
+    limited = await db_client.post(
+        endpoint,
+        headers={**base_headers, "X-Forwarded-For": "2001:db8:abcd:1234:1:2:3:4"},
+    )
+    assert limited.status_code == 429
+    assert int(limited.headers["Retry-After"]) >= 1
+    assert limited.json()["error"]["code"] == "rate_limit_exceeded"
+
+    # A different /64 network gets an independent bucket
+    other_prefix = await db_client.post(
+        endpoint,
+        headers={**base_headers, "X-Forwarded-For": "2001:db8:abcd:1235::1"},
+    )
+    assert other_prefix.status_code == 200
+
+    buckets = app.state.playback_rate_limiter._buckets
+    assert "2001:db8:abcd:1234::/64" in buckets
+    assert "2001:db8:abcd:1235::/64" in buckets
+    assert "2001:db8:abcd:1234::1" not in buckets
+
+
+async def test_playback_url_rate_limit_preserves_ipv4_mapped_loopback_and_proxy_rules(
+    app: FastAPI,
+    db_session: AsyncSession,
+    db_client: httpx.AsyncClient,
+    playback_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PLAYBACK_RATE_LIMIT_PER_MINUTE", "2")
+    get_settings.cache_clear()
+    await seed_catalog(db_session, verify_media=False)
+    endpoint = f"/api/v1/tracks/{_id('track:1')}/playback-url"
+    base_headers = {"Content-Type": "application/json"}
+
+    # IPv4 /32 consumption + IPv4-mapped IPv6 unmapping to the same IPv4 bucket
+    for _ in range(2):
+        ok_v4 = await db_client.post(
+            endpoint,
+            headers={**base_headers, "X-Forwarded-For": "203.0.113.10"},
+        )
+        assert ok_v4.status_code == 200
+
+    mapped_blocked = await db_client.post(
+        endpoint,
+        headers={**base_headers, "X-Forwarded-For": "::ffff:203.0.113.10"},
+    )
+    assert mapped_blocked.status_code == 429
+
+    # Neighbor IPv4 in the same /24 stays separate (/32)
+    neighbor_v4 = await db_client.post(
+        endpoint,
+        headers={**base_headers, "X-Forwarded-For": "203.0.113.11"},
+    )
+    assert neighbor_v4.status_code == 200
+
+    # Loopback ::1 retains exact loopback key (shares neither with ::/64 nor 127.0.0.1)
+    loopback_transport = httpx.ASGITransport(app=app, client=("::1", 54321))
+    async with httpx.AsyncClient(transport=loopback_transport, base_url="http://testserver") as lc:
+        for _ in range(2):
+            assert (await lc.post(endpoint, headers=base_headers)).status_code == 200
+        assert (await lc.post(endpoint, headers=base_headers)).status_code == 429
+
+    # Untrusted peer cannot spoof X-Forwarded-For across IPv6 prefixes
+    untrusted_transport = httpx.ASGITransport(app=app, client=("198.51.100.55", 54321))
+    async with httpx.AsyncClient(transport=untrusted_transport, base_url="http://testserver") as uc:
+        for idx in range(2):
+            r = await uc.post(
+                endpoint,
+                headers={**base_headers, "X-Forwarded-For": f"2001:db8:dead:beef::{idx + 1}"},
+            )
+            assert r.status_code == 200
+        spoof_blocked = await uc.post(
+            endpoint,
+            headers={**base_headers, "X-Forwarded-For": "2001:db8:f00d:cafe::1"},
+        )
+        assert spoof_blocked.status_code == 429
+
+    buckets = app.state.playback_rate_limiter._buckets
+    assert "203.0.113.10" in buckets
+    assert "::ffff:203.0.113.10" not in buckets
+    assert "203.0.113.11" in buckets
+    assert "::1" in buckets
+    assert "::/64" not in buckets
+    assert "198.51.100.55" in buckets

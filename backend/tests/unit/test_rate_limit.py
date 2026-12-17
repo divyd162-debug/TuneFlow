@@ -155,11 +155,24 @@ async def test_sliding_window_concurrent_burst_enforces_exact_limit() -> None:
 
 def test_normalize_rate_limit_ip_ipv4_ipv6_and_loopback() -> None:
     assert normalize_rate_limit_ip("203.0.113.10") == "203.0.113.10"
+    assert normalize_rate_limit_ip("203.0.113.11") == "203.0.113.11"
+    assert normalize_rate_limit_ip("203.0.113.10") != normalize_rate_limit_ip("203.0.113.11")
     assert normalize_rate_limit_ip("::1") == "::1"
+    assert normalize_rate_limit_ip("0:0:0:0:0:0:0:1") == "::1"
+    assert normalize_rate_limit_ip("127.0.0.1") == "127.0.0.1"
     assert normalize_rate_limit_ip("::ffff:192.0.2.5") == "192.0.2.5"
+    assert normalize_rate_limit_ip("::ffff:c000:0205") == "192.0.2.5"
+    assert normalize_rate_limit_ip("::ffff:192.0.2.6") == "192.0.2.6"
     assert normalize_rate_limit_ip("2001:db8:abcd:1234::1") == "2001:db8:abcd:1234::/64"
     assert normalize_rate_limit_ip("2001:db8:abcd:1234:ffff::99") == "2001:db8:abcd:1234::/64"
+    assert (
+        normalize_rate_limit_ip(" 2001:0DB8:ABCD:1234:0000:0000:0000:0002 ")
+        == "2001:db8:abcd:1234::/64"
+    )
     assert normalize_rate_limit_ip("2001:db8:abcd:1235::1") == "2001:db8:abcd:1235::/64"
+    assert normalize_rate_limit_ip("2001:db8:abcd:1234::1") != normalize_rate_limit_ip(
+        "2001:db8:abcd:1235::1"
+    )
     assert normalize_rate_limit_ip("unknown") == "unknown"
 
 
