@@ -3,11 +3,13 @@
 import uuid
 
 from fastapi import status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.errors import AppError
 from app.models.playlist import Playlist, PlaylistTrack
+from app.modules.catalog.repository import CatalogRepository
 from app.modules.catalog.schemas import PaginatedResponse
 from app.modules.catalog.service import map_track_summary
 from app.modules.playlists.repository import PlaylistsRepository
@@ -19,6 +21,26 @@ from app.modules.playlists.schemas import (
     PlaylistUpdateRequest,
     PlaylistVisibility,
 )
+
+PG_INT4_MAX = 2_147_483_647
+MAX_SAFE_PLAYLIST_POSITION = (PG_INT4_MAX - 1) // 2
+
+
+def _is_duplicate_playlist_track_error(exc: IntegrityError) -> bool:
+    """Return True strictly for PostgreSQL 23505 on pk_playlist_tracks."""
+    orig = exc.orig
+    if orig is None:
+        return False
+    sqlstate = getattr(orig, "sqlstate", None)
+    if sqlstate != "23505":
+        return False
+    diag: object = getattr(orig, "diag", None)
+    constraint_name: object = getattr(diag, "constraint_name", None) if diag is not None else None
+    if constraint_name is None:
+        constraint_name = getattr(orig, "constraint_name", None)
+    if constraint_name is not None:
+        return bool(constraint_name == "pk_playlist_tracks")
+    return "pk_playlist_tracks" in str(orig)
 
 
 def _as_visibility(raw_visibility: str) -> PlaylistVisibility:
@@ -111,10 +133,12 @@ class PlaylistsService:
         self,
         db_session: AsyncSession,
         playlists_repo: PlaylistsRepository,
+        catalog_repo: CatalogRepository,
         settings: Settings,
     ) -> None:
         self._db = db_session
         self._playlists = playlists_repo
+        self._catalog = catalog_repo
         self._settings = settings
 
     async def create_playlist(
@@ -258,6 +282,90 @@ class PlaylistsService:
             locked = await self._playlists.lock_playlist(playlist_id)
             _authorize_write(locked, actor_id)
             await self._playlists.delete_playlist(playlist_id)
+            await self._db.commit()
+        except Exception:
+            await self._db.rollback()
+            raise
+
+    async def add_track_to_playlist(
+        self,
+        *,
+        playlist_id: uuid.UUID,
+        actor_id: uuid.UUID,
+        track_id: uuid.UUID,
+    ) -> PlaylistTrackItem:
+        """Append a published track to an owned playlist after authz, cap, and position checks."""
+        try:
+            locked = await self._playlists.lock_playlist(playlist_id)
+            _authorize_write(locked, actor_id)
+
+            track = await self._catalog.get_published_track(track_id)
+            if track is None:
+                raise AppError(status.HTTP_404_NOT_FOUND, "track_not_found", "Track not found")
+
+            physical_count = await self._playlists.count_playlist_tracks(playlist_id)
+            if physical_count >= self._settings.max_playlist_tracks:
+                raise AppError(
+                    status.HTTP_409_CONFLICT,
+                    "playlist_track_limit_exceeded",
+                    f"Maximum of {self._settings.max_playlist_tracks} tracks per playlist reached",
+                )
+
+            max_pos = await self._playlists.get_max_track_position(playlist_id)
+            next_pos = 0 if max_pos is None else max_pos + 1
+            if next_pos > MAX_SAFE_PLAYLIST_POSITION:
+                raise AppError(
+                    status.HTTP_409_CONFLICT,
+                    "playlist_position_space_exhausted",
+                    "Playlist position range exhausted",
+                )
+
+            membership = await self._playlists.add_playlist_track(
+                playlist_id=playlist_id,
+                track_id=track_id,
+                position=next_pos,
+                added_by=actor_id,
+            )
+            await self._playlists.touch_playlist_updated_at(playlist_id)
+            item = PlaylistTrackItem(
+                track=map_track_summary(track),
+                position=membership.position,
+                added_at=membership.added_at,
+            )
+            await self._db.commit()
+            return item
+        except IntegrityError as exc:
+            await self._db.rollback()
+            if _is_duplicate_playlist_track_error(exc):
+                raise AppError(
+                    status.HTTP_409_CONFLICT,
+                    "playlist_track_exists",
+                    "Track is already in this playlist",
+                ) from exc
+            raise
+        except Exception:
+            await self._db.rollback()
+            raise
+
+    async def remove_track_from_playlist(
+        self,
+        *,
+        playlist_id: uuid.UUID,
+        actor_id: uuid.UUID,
+        track_id: uuid.UUID,
+    ) -> None:
+        """Idempotently remove track_id from an owned playlist regardless of track status."""
+        try:
+            locked = await self._playlists.lock_playlist(playlist_id)
+            _authorize_write(locked, actor_id)
+
+            deleted_count = await self._playlists.delete_playlist_track(
+                playlist_id=playlist_id,
+                track_id=track_id,
+            )
+            if deleted_count > 0:
+                await self._playlists.touch_playlist_updated_at(playlist_id)
+
             await self._db.commit()
         except Exception:
             await self._db.rollback()

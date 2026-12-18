@@ -1,8 +1,10 @@
 """PostgreSQL data access for user playlists and published track memberships."""
 
 import uuid
+from typing import Any, cast
 
 from sqlalchemy import and_, delete, func, select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -141,3 +143,58 @@ class PlaylistsRepository:
         """Delete a playlist row, letting PostgreSQL ON DELETE CASCADE remove memberships."""
         stmt = delete(Playlist).where(Playlist.id == playlist_id)
         await self._session.execute(stmt)
+
+    async def count_playlist_tracks(self, playlist_id: uuid.UUID) -> int:
+        """Return total physical playlist_tracks row count regardless of track status."""
+        stmt = (
+            select(func.count())
+            .select_from(PlaylistTrack)
+            .where(PlaylistTrack.playlist_id == playlist_id)
+        )
+        return int((await self._session.execute(stmt)).scalar_one())
+
+    async def get_max_track_position(self, playlist_id: uuid.UUID) -> int | None:
+        """Return raw MAX(position) for playlist_id without SQL arithmetic."""
+        stmt = select(func.max(PlaylistTrack.position)).where(
+            PlaylistTrack.playlist_id == playlist_id
+        )
+        max_pos = (await self._session.execute(stmt)).scalar_one()
+        return int(max_pos) if max_pos is not None else None
+
+    async def add_playlist_track(
+        self,
+        *,
+        playlist_id: uuid.UUID,
+        track_id: uuid.UUID,
+        position: int,
+        added_by: uuid.UUID | None,
+    ) -> PlaylistTrack:
+        """Insert a playlist membership row, flush constraints, and refresh added_at."""
+        membership = PlaylistTrack(
+            playlist_id=playlist_id,
+            track_id=track_id,
+            position=position,
+            added_by=added_by,
+        )
+        self._session.add(membership)
+        await self._session.flush()
+        await self._session.refresh(membership)
+        return membership
+
+    async def touch_playlist_updated_at(self, playlist_id: uuid.UUID) -> None:
+        """Bump playlists.updated_at in the active transaction."""
+        await self.update_playlist_fields(playlist_id=playlist_id, values={})
+
+    async def delete_playlist_track(
+        self,
+        *,
+        playlist_id: uuid.UUID,
+        track_id: uuid.UUID,
+    ) -> int:
+        """Delete a membership row regardless of track status and return affected row count."""
+        stmt = delete(PlaylistTrack).where(
+            PlaylistTrack.playlist_id == playlist_id,
+            PlaylistTrack.track_id == track_id,
+        )
+        result = cast(CursorResult[Any], await self._session.execute(stmt))
+        return int(result.rowcount or 0)
