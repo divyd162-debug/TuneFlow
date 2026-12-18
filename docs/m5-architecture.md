@@ -1,10 +1,11 @@
 # TuneFlow — Milestone M5 Architecture: Library, Playlists & Listening History
 
-**Milestone:** M5 — Library, Playlists & Listening History  
-**Published M5.2 Source Baseline:** `main` @ `13e009e346f59086961cae6c3b480eb9d46fc2f6` (`feat(library): add liked-tracks API and tests`)  
-**Status:** In Progress (`M5.1` & `M5.2` Complete & Published; `M5.3`–`M5.6` Pending — pre-`M5.3` audit corrections pending review; Next Stage: `M5.3`)  
-**M5.3 Baseline Policy:** `13e009e346f59086961cae6c3b480eb9d46fc2f6` is the published M5.2 source baseline. The current working tree contains uncommitted pre-`M5.3` audit corrections (`AUD-01` implementation/tests and documentation reconciliation) that remain pending review and must be accepted before `M5.3` implementation begins. Refresh the definitive `M5.3` implementation baseline SHA after those pre-`M5.3` corrections have been reviewed, committed, pushed, and verified.
-**References:**
+- **Milestone:** M5 — Library, Playlists & Listening History
+- **Published M5.2 Feature Commit:** `main` @ `13e009e346f59086961cae6c3b480eb9d46fc2f6` (`feat(library): add liked-tracks API and tests`)
+- **Published Repository Preflight Baseline:** `main` @ `f4e9190236274b177daf5a2ac099225991cf17a8` (CI run `50101948258`, `success` across all 4 jobs)
+- **Status:** In Progress (`M5.1` & `M5.2` Complete & Published; `M5.3` Stage 0 Spec Reconciliation Pending Commit/Push; `M5.3`–`M5.6` Implementation Pending — Next Implementation Stage: `M5.3`)
+- **Baseline & Stage 0 Reconciliation Note:** `13e009e346f59086961cae6c3b480eb9d46fc2f6` is the historical published M5.2 feature commit. The published repository preflight baseline (`f4e9190236274b177daf5a2ac099225991cf17a8`) incorporates three already-pushed and verified pre-`M5.3` audit commits (`3b5a9a13024124139b696af399ccf38c0a8c73db`, `aab77ea2ada749c9ff5e257f32c1ff65bfa656aa`, `f4e9190236274b177daf5a2ac099225991cf17a8`), which passed GitHub Actions CI run `50101948258` across all four jobs and matched `origin/main`. This document and [m5-implementation-plan.md](m5-implementation-plan.md) currently contain uncommitted Stage 0 contract reconciliation updates (resolving specification blockers `M5.3-01`–`M5.3-04` and P2 clarifications in docs only, not yet implemented); once reviewed, committed, and pushed, refresh the definitive `M5.3` implementation baseline SHA to that resulting commit.
+- **References:**
 - [Implementation Roadmap](implementation-roadmap.md)
 - [M5 Implementation Plan](m5-implementation-plan.md)
 - [Architecture Decisions (ADRs)](architecture-decisions.md)
@@ -147,7 +148,7 @@ All constraint and index names conform to `NAMING_CONVENTION` in `backend/app/co
 | `description` | `Text` | `True` | `None` | Bounded to `<= 1000` chars at Pydantic/service layer |
 | `visibility` | `String(20)` | `False` | `'private'` | `CHECK (visibility IN ('private', 'public'))` (`ck_playlists_visibility_valid`) |
 | `created_at` | `DateTime(timezone=True)` | `False` | `func.now()` | Server UTC timestamp |
-| `updated_at` | `DateTime(timezone=True)` | `False` | `func.now()` | Server default `now()`, `onupdate=func.now()`, explicitly bumped on track add/remove/reorder |
+| `updated_at` | `DateTime(timezone=True)` | `False` | `func.now()` | Server default `now()`, ORM `onupdate=func.now()`; must be bumped explicitly in SQL/service within the same transaction on track add, actual track removal (not no-op deletes), and reorder |
 
 - **Indexes:** `ix_playlists_owner_id_updated_at` on `(owner_id, updated_at)` (serves `WHERE owner_id = :uid ORDER BY updated_at DESC, id ASC` via PostgreSQL backward index scan with zero `alembic check` reflection quirks).
 - **Schema Reconciliation Note (`cover_key`):** Earlier blueprint drafts (`TuneFlow_Technical_Blueprint.md` §6.1, `architecture-review.md` §6.1) included `cover_key TEXT NULL` on `playlists`. Because M5 has no custom playlist cover upload (artwork upload is M6 admin-only for albums/tracks), `cover_key` is intentionally omitted in `0004` to keep the schema minimal and free of dead columns.
@@ -203,8 +204,8 @@ All constraint and index names conform to `NAMING_CONVENTION` in `backend/app/co
 |---|---|---|---|
 | **User deleted** (`DELETE FROM users`) | Rows cascade-deleted (`ON DELETE CASCADE`). | Owned `playlists` cascade-deleted, which cascades `playlist_tracks`. `added_by` on any other playlist becomes `NULL` (`ON DELETE SET NULL`). | Rows cascade-deleted (`ON DELETE CASCADE`). |
 | **Playlist deleted** (`DELETE /playlists/{id}`) | Unchanged. | `playlists` row deleted; `playlist_tracks` cascade-deleted (`ON DELETE CASCADE`). | Unchanged. |
-| **Track hard-deleted** (`DELETE FROM tracks`, e.g., admin cleanup of test/draft data) | Rows cascade-deleted (`ON DELETE CASCADE`). | Rows cascade-deleted (`ON DELETE CASCADE`). Sparse gaps in remaining `playlist_tracks.position` remain valid (`>= 0`, unique) and normalize on next reorder; `POST /tracks` always computes `COALESCE(MAX(position), -1) + 1`, never `COUNT(*)`. | Rows cascade-deleted (`ON DELETE CASCADE`). |
-| **Track unpublished (`draft`) or `archived`** | Row is **preserved** in DB (so re-publishing restores it), **excluded** from `GET /me/liked-tracks` and `GET /me/liked-tracks/ids`, **rejected** (`404`) on new `PUT /me/liked-tracks/{id}`, and **allowed** (`204`) on `DELETE /me/liked-tracks/{id}` so users can clean up stale items. | Row is **preserved** in DB, **excluded** from `GET /playlists/{id}` `tracks` and `track_count`, **rejected** (`404`) on `POST /playlists/{id}/tracks`, and **allowed** (`204`) on `DELETE /playlists/{id}/tracks/{track_id}`. During `PUT /playlists/{id}/tracks/order`, exact-set validation covers all visible (`published`) tracks while any hidden non-published rows are moved cleanly to trailing positions `K..N-1` (see §5). | Row is **preserved** in DB, **excluded** from `GET /me/recently-played`, and **rejected** (`404`) on new `POST /playback/events`. |
+| **Track hard-deleted** (`DELETE FROM tracks`, e.g., admin cleanup of test/draft data) | Rows cascade-deleted (`ON DELETE CASCADE`). | Rows cascade-deleted (`ON DELETE CASCADE`). Sparse gaps in remaining `playlist_tracks.position` remain valid (`>= 0`, unique) and normalize on next reorder; `POST /tracks` queries raw `MAX(position)` and computes `0 if max_pos is None else max_pos + 1` in Python, never `COUNT(*)`. | Rows cascade-deleted (`ON DELETE CASCADE`). |
+| **Track unpublished (`draft`) or `archived`** | Row is **preserved** in DB (so re-publishing restores it), **excluded** from `GET /me/liked-tracks` and `GET /me/liked-tracks/ids`, **rejected** (`404`) on new `PUT /me/liked-tracks/{id}`, and **allowed** (`204`) on `DELETE /me/liked-tracks/{id}` so users can clean up stale items. | Row is **preserved** in DB, **excluded** from `GET /me/playlists` `track_count` and `GET /playlists/{id}` `tracks` and `track_count` (while continuing to occupy a physical membership slot toward `MAX_PLAYLIST_TRACKS = 500` until removed), **rejected** (`404` after playlist write authorization) on `POST /playlists/{id}/tracks`, and **allowed** (`204`) on `DELETE /playlists/{id}/tracks/{track_id}`. During `PUT /playlists/{id}/tracks/order`, exact-set validation covers all visible (`published`) tracks while any hidden non-published rows are retained and moved cleanly to trailing positions `K..N-1` preserving relative order (see §5). | Row is **preserved** in DB, **excluded** from `GET /me/recently-played`, and **rejected** (`404`) on new `POST /playback/events`. |
 
 ---
 
@@ -214,34 +215,35 @@ All error responses use the standard `AppError` envelope:
 `{ "error": { "code": "...", "message": "...", "request_id": "..." } }`.
 All list endpoints use `PaginatedResponse[T]`:
 `{ "items": [...], "page": 1, "page_size": 20, "total": 0 }` (`page >= 1`, `1 <= page_size <= 50`).
-Every state-changing (`POST`, `PUT`, `PATCH`, `DELETE`) M5 route enforces `require_origin_and_referer` -> `require_csrf` -> `get_current_user` in dependency order (`Origin` / `CSRF` fail first with `403`, whereas an anonymous request carrying valid `Origin` and a valid pre-auth `tuneflow_preauth_nonce` + HMAC `"p"` CSRF token passes `require_csrf` and fails at `get_current_user` with `401 unauthenticated`). Only `POST /tracks/{track_id}/playback-url` retains its M2/ADR-003 CSRF exemption.
+Every state-changing (`POST`, `PUT`, `PATCH`, `DELETE`) M5 route enforces `require_origin_and_referer` -> `require_csrf` -> `get_current_user` in dependency order (`Origin` / `CSRF` fail first with `403`, whereas an anonymous request carrying valid `Origin` and a valid pre-auth `tuneflow_preauth_nonce` + HMAC `"p"` CSRF token passes `require_csrf` and fails at `get_current_user` with `401 unauthenticated`). Only `POST /tracks/{track_id}/playback-url` retains its M2/ADR-003 CSRF exemption. Within `modules/playlists/router.py`, declare `PUT /playlists/{playlist_id}/tracks/order` before `DELETE /playlists/{playlist_id}/tracks/{track_id}` so unexpected HTTP methods targeting `/tracks/order` resolve to `405` rather than UUID-parsing `"order"` (`422`).
 
 ### 4.1 Endpoint & Authorization Matrix
 
-| Method & Path | Auth | CSRF & Origin | Owner / Visibility Rule | Status Codes |
-|---|---|---|---|---|
-| `GET /me/liked-tracks` | `get_current_user` | Safe (`GET`) | Scoped to `current_user.id` | `200`, `401`, `422` |
-| `GET /me/liked-tracks/ids` | `get_current_user` | Safe (`GET`) | Scoped to `current_user.id` | `200`, `401` |
-| `PUT /me/liked-tracks/{track_id}` | `get_current_user` | `Origin` + `require_csrf` | Session `user_id`; published track only | `204`, `401`, `403`, `404` |
-| `DELETE /me/liked-tracks/{track_id}` | `get_current_user` | `Origin` + `require_csrf` | Session `user_id`; idempotent | `204`, `401`, `403` |
-| `POST /playlists` | `get_current_user` | `Origin` + `require_csrf` | `owner_id = current_user.id` | `201`, `401`, `403`, `409`, `422` |
-| `GET /me/playlists` | `get_current_user` | Safe (`GET`) | Scoped to `owner_id == current_user.id` | `200`, `401`, `422` |
-| `GET /playlists/{playlist_id}` | `get_optional_auth_context` | Safe (`GET`) | Public -> anyone; Private -> owner only, else `404` | `200`, `404` |
-| `PATCH /playlists/{playlist_id}` | `get_current_user` | `Origin` + `require_csrf` | Owner only (`404` private/missing, `403` public non-owner) | `200`, `401`, `403`, `404`, `422` |
-| `DELETE /playlists/{playlist_id}` | `get_current_user` | `Origin` + `require_csrf` | Owner only (`404` private/missing, `403` public non-owner) | `204`, `401`, `403`, `404` |
-| `POST /playlists/{playlist_id}/tracks` | `get_current_user` | `Origin` + `require_csrf` | Owner only + published track (`409` duplicate/limit) | `201`, `401`, `403`, `404`, `409`, `422` |
-| `DELETE /playlists/{playlist_id}/tracks/{track_id}` | `get_current_user` | `Origin` + `require_csrf` | Owner only; idempotent | `204`, `401`, `403`, `404` |
-| `PUT /playlists/{playlist_id}/tracks/order` | `get_current_user` | `Origin` + `require_csrf` | Owner only; positive-offset 1:1 reorder | `200`, `401`, `403`, `404`, `409`, `422` |
-| `POST /tracks/{track_id}/playback-url` | Public (Published) | `Origin` + JSON + RL (**CSRF-Exempt**) | Preserved unchanged from M2 | `200`, `403`, `404`, `415`, `422`, `429`, `503` |
-| `POST /playback/events` | `get_current_user` | `Origin` + `require_csrf` + RL | Session `user_id`; published track; sanity + threshold | `201`, `200`, `401`, `403`, `404`, `409`, `422`, `429`, `503` |
-| `GET /me/recently-played` | `get_current_user` | Safe (`GET`) | Scoped to `current_user.id`; collapsed latest per track | `200`, `401`, `422` |
+| Method & Path | Auth | CSRF & Origin | Owner / Visibility Rule | Success Response | Error / Status Codes |
+|---|---|---|---|---|---|
+| `GET /me/liked-tracks` | `get_current_user` | Safe (`GET`) | Scoped to `current_user.id` | `200 PaginatedResponse[LikedTrackItem]` | `200`, `401`, `422` |
+| `GET /me/liked-tracks/ids` | `get_current_user` | Safe (`GET`) | Scoped to `current_user.id` | `200 LikedTrackIdsResponse` | `200`, `401` |
+| `PUT /me/liked-tracks/{track_id}` | `get_current_user` | `Origin` + `require_csrf` | Session `user_id`; published track only | `204 No Content` | `204`, `401`, `403`, `404` |
+| `DELETE /me/liked-tracks/{track_id}` | `get_current_user` | `Origin` + `require_csrf` | Session `user_id`; idempotent | `204 No Content` | `204`, `401`, `403` |
+| `POST /playlists` | `get_current_user` | `Origin` + `require_csrf` | `owner_id = current_user.id` | `201 PlaylistDetail` (`tracks: []`, `track_count: 0`) | `201`, `401`, `403`, `409`, `422` |
+| `GET /me/playlists` | `get_current_user` | Safe (`GET`) | Scoped to `owner_id == current_user.id` | `200 PaginatedResponse[PlaylistSummary]` | `200`, `401`, `422` |
+| `GET /playlists/{playlist_id}` | `get_optional_auth_context` | Safe (`GET`) | Public -> anyone; Private -> owner only, else `404` | `200 PlaylistDetail` | `200`, `404` |
+| `PATCH /playlists/{playlist_id}` | `get_current_user` | `Origin` + `require_csrf` | Owner only (`404` private/missing, `403` public non-owner) | `200 PlaylistDetail` | `200`, `401`, `403`, `404`, `422` |
+| `DELETE /playlists/{playlist_id}` | `get_current_user` | `Origin` + `require_csrf` | Owner only (`404` private/missing, `403` public non-owner) | `204 No Content` | `204`, `401`, `403`, `404` |
+| `POST /playlists/{playlist_id}/tracks` | `get_current_user` | `Origin` + `require_csrf` | Owner authz first (`404`/`403`), then published track check (`409` dup/limit/overflow) | `201 PlaylistTrackItem` | `201`, `401`, `403`, `404`, `409`, `422` |
+| `DELETE /playlists/{playlist_id}/tracks/{track_id}` | `get_current_user` | `Origin` + `require_csrf` | Owner only (`404`/`403`); idempotent | `204 No Content` | `204`, `401`, `403`, `404` |
+| `PUT /playlists/{playlist_id}/tracks/order` | `get_current_user` | `Origin` + `require_csrf` | Owner only (`404`/`403`); positive-offset 1:1 reorder | `200 PlaylistDetail` | `200`, `401`, `403`, `404`, `409`, `422` |
+| `POST /tracks/{track_id}/playback-url` | Public (Published) | `Origin` + JSON + RL (**CSRF-Exempt**) | Preserved unchanged from M2 | `200 PlaybackUrlResponse` | `200`, `403`, `404`, `415`, `422`, `429`, `503` |
+| `POST /playback/events` | `get_current_user` | `Origin` + `require_csrf` + RL | Session `user_id`; published track; sanity + threshold | `201` / `200 PlayEventRecordResponse` | `201`, `200`, `401`, `403`, `404`, `409`, `422`, `429`, `503` |
+| `GET /me/recently-played` | `get_current_user` | Safe (`GET`) | Scoped to `current_user.id`; collapsed latest per track | `200 PaginatedResponse[RecentlyPlayedItem]` | `200`, `401`, `422` |
 
 ### 4.2 Non-Disclosing Private Playlist Rule (`404` vs `403`)
 - **Viewer-Specific HTTP Caching (`Cache-Control: private, no-store` + `Pragma: no-cache` on Every Response, Including `404`):** Because `GET /playlists/{playlist_id}` returns viewer-dependent `is_owner: bool` (and HTTP `404` responses can be heuristically cached, risking reuse of a non-owner's viewer-dependent `404` for the playlist owner), **every** response from `GET /playlists/{playlist_id}`—including `200` (public playlist or owner viewing private playlist) AND `404 playlist_not_found` (anonymous/non-owner private access or missing playlist)—MUST return `Cache-Control: private, no-store` and `Pragma: no-cache`.
   - *Implementation rule (`core/errors.py` `exc.headers`):* FastAPI's `handle_app_error` builds a fresh `JSONResponse(headers=exc.headers)` and discards headers attached only to an injected `Response` when `AppError` is raised. Therefore, the `GET /playlists/{playlist_id}` route handler sets both headers on `response.headers` for `200 OK` **and** attaches `{"Cache-Control": "private, no-store", "Pragma": "no-cache"}` to `exc.headers` on any raised `AppError` (preserving `PlaylistsService` HTTP-header independence).
   - Likewise, user-scoped `GET /me/*` endpoints (`/me/liked-tracks`, `/me/liked-tracks/ids`, `/me/playlists`, `/me/recently-played`) set `Cache-Control: private, no-store` and `Pragma: no-cache` on **successful `200 OK` responses** (Option A, matching TuneFlow's existing `/users/me` and `/auth/me` pattern). Unlike `GET /playlists/{id}`—whose `404` is heuristically cacheable per RFC 9111 and shares a URL with owner `200`s—`GET /me/*` endpoints return `401` (`Depends(get_current_user)`) and `422` (`RequestValidationError`) before route execution, contain zero private user data on error, and are not heuristically cacheable; guaranteeing these headers on `422` without modifying `get_current_user` or duplicating `core/errors.py` formatters would require global path-matching middleware in `main.py` or path checks in `core/errors.py`. Setting the headers on `response: Response` inside each `GET /me/*` route handler keeps caching policy scoped exclusively to those endpoints with zero impact on unrelated routes.
-- If `playlist` does not exist OR (`playlist.visibility == "private"` and caller is anonymous or `caller.id != playlist.owner_id`): return **`404 Not Found`** (`code: "playlist_not_found"`, `"Playlist not found"`). Returning `404` consistently prevents a non-owner from distinguishing a private playlist UUID from a nonexistent UUID.
-- If `playlist.visibility == "public"`: the resource's existence is intentionally public by UUID URL. Non-owners may `GET /playlists/{playlist_id}` (`200`, with `is_owner: false`), while any authenticated non-owner attempting `PATCH`, `DELETE`, `POST /tracks`, `DELETE /tracks/{id}`, or `PUT /tracks/order` receives **`403 Forbidden`** (`code: "playlist_forbidden"`, `"You do not have permission to modify this playlist"`). Unauthenticated callers on unsafe endpoints always fail first at `get_current_user` with `401 unauthenticated` (after `Origin` + `CSRF`).
+- If `playlist` does not exist OR (`playlist.visibility == "private"` and caller is anonymous or `caller.id != playlist.owner_id`): return **`404 Not Found`** (`code: "playlist_not_found"`, `"Playlist not found"`). Returning `404` consistently prevents a non-owner from distinguishing a private playlist UUID from a nonexistent UUID across `GET`, `PATCH`, `DELETE`, `POST /tracks`, `DELETE /tracks/{track_id}`, and `PUT /tracks/order`.
+- If `playlist.visibility == "public"`: the resource's existence is intentionally public by UUID URL. Non-owners may `GET /playlists/{playlist_id}` (`200`, with `is_owner: false`), while any authenticated non-owner attempting `PATCH`, `DELETE`, `POST /tracks`, `DELETE /tracks/{track_id}`, or `PUT /tracks/order` receives **`403 Forbidden`** (`code: "playlist_forbidden"`, `"You do not have permission to modify this playlist"`). Unauthenticated callers on unsafe endpoints always fail first at `get_current_user` with `401 unauthenticated` (after `Origin` + `CSRF`).
+- **Authorization-Before-Track-Lookup Rule (`POST /playlists/{playlist_id}/tracks`):** Playlist locking (`FOR UPDATE`) and ownership/visibility authorization (`_authorize_write`) MUST run **before** checking `Track.status == "published"`. Thus an authenticated non-owner submitting a draft, archived, or nonexistent `track_id` to a `public` playlist receives `403 playlist_forbidden` (and `404 playlist_not_found` for a `private` playlist), never `404 track_not_found`—preventing track existence or publication probing through another user's playlist.
 
 ### 4.3 Detailed Schemas
 
@@ -252,20 +254,32 @@ Every state-changing (`POST`, `PUT`, `PATCH`, `DELETE`) M5 route enforces `requi
 - **Response Caching Contract (`GET /me/liked-tracks`, `GET /me/liked-tracks/ids` — Option A):** Both endpoints set `Cache-Control: private, no-store` and `Pragma: no-cache` on the injected FastAPI `Response` inside the route handler, covering **successful `200 OK` responses only**. FastAPI resolves `Depends(get_current_user)` (`401 AppError`) and query validation (`422 RequestValidationError`) before invoking the handler and routes exceptions to `core/errors.py` (`build_error_response`), which replaces any injected `Response` object with a fresh `JSONResponse`. Thus `401` and `422` retain standard error responses (`ErrorResponse` with `request_id`, no private data) without requiring no-store headers, keeping the caching policy strictly scoped to `modules/library/router.py` without touching `main.py`, `core/errors.py`, or shared `get_current_user`.
 - **Concurrency & Idempotency (`PUT` & `DELETE`):** `PUT /me/liked-tracks/{track_id}` checks `CatalogRepository.get_published_track(track_id)` (`404 track_not_found` if absent/draft/archived) and executes PostgreSQL `INSERT ... ON CONFLICT (user_id, track_id) DO NOTHING`. Concurrent duplicate `PUT`s from double-clicks or multiple tabs produce exactly one row and both return `204 No Content` with zero `500` errors. `DELETE /me/liked-tracks/{track_id}` deletes directly by `(current_user.id, track_id)` without requiring a published-track lookup (allowing users to clean up likes after a track is archived/unpublished) and returns `204 No Content` whether or not a row existed. Neither `PUT` nor `DELETE` ever accepts `user_id` from path, query, or body.
 
-#### Playlists (`modules/playlists/schemas.py`)
+#### Playlists (`modules/playlists/schemas.py`, `repository.py`, `service.py`)
 - Limits & Validation:
-  - `name`: stripped `str`, `1..150` chars (`not name.strip()` rejected with `422`).
-  - `description`: optional `str`, stripped; empty string `""` normalized to `None`; `max_length=1000`.
+  - `name`: stripped `str`, `1..150` chars (`not name.strip()` rejected with `422 validation_error`). Duplicate playlist names owned by the same user are permitted.
+  - `description`: optional `str`, normalized **before** its field-level `max_length=1000` check (`@field_validator("description", mode="before")` stripping outer whitespace and normalizing `""` / `"   "` / `None` to `None`). Consequently, raw input exceeding `1,000` characters whose stripped value is `<= 1,000` characters is accepted, while stripped values `> 1,000` characters fail with `422 validation_error`.
   - `visibility`: `Literal["private", "public"]`, default `"private"`.
-  - `MAX_PLAYLISTS_PER_USER = 100` (`409 playlist_limit_exceeded`).
-  - `MAX_PLAYLIST_TRACKS = 500` (`409 playlist_track_limit_exceeded`).
-- `PlaylistCreateRequest` (`extra="forbid"`): `{ name: str, description: str | None = None, visibility: Literal["private", "public"] = "private" }`
-- `PlaylistUpdateRequest` (`extra="forbid"`): `{ name: str | None = None, description: str | None = None, visibility: Literal["private", "public"] | None = None }` (using `model_fields_set` so explicit `description: null` clears the description while omitted `description` leaves it unchanged).
-- `PlaylistSummary`: `{ id: UUID, owner_id: UUID, owner_display_name: str, name: str, description: str | None, visibility: Literal["private", "public"], is_owner: bool, track_count: int, created_at: datetime, updated_at: datetime }`
-- `PlaylistTrackItem`: `{ track: TrackSummary, position: int, added_at: datetime }`
-- `PlaylistDetail(PlaylistSummary)`: `{ ..., tracks: list[PlaylistTrackItem] }`
-- `PlaylistTrackAddRequest` (`extra="forbid"`): `{ track_id: UUID }`
-- `PlaylistReorderRequest` (`extra="forbid"`): `{ track_ids: list[UUID] }` (Pydantic validator rejects duplicate UUIDs in `track_ids` with `422 validation_error`).
+  - `MAX_PLAYLISTS_PER_USER = 100` (`409 playlist_limit_exceeded`; positive `>= 1` `Settings` validator).
+  - `MAX_PLAYLIST_TRACKS = 500` (`409 playlist_track_limit_exceeded`; positive `>= 1` `Settings` validator, with no extra configuration upper bound — service-layer `MAX_SAFE_PLAYLIST_POSITION` checks remain authoritative for safe append and reorder position allocation, separate from physical row count quota). Applied strictly against **physical `playlist_tracks` rows** (including hidden `draft`/`archived` membership rows until removed), keeping DB membership and Phase 2 `CASE` SQL bounded at `500` and preventing track republication from exceeding the quota.
+- `PlaylistCreateRequest` (`extra="forbid"`): `{ name: str, description: str | None = None, visibility: Literal["private", "public"] = "private" }`. Endpoint returns **`201 PlaylistDetail`** (`tracks: []`, `track_count: 0`).
+- `PlaylistUpdateRequest` (`extra="forbid"`): declares `name` (`str`) and `visibility` (`Literal["private", "public"]`) as **non-nullable** fields (using non-`None` defaults ignored unless present in `model_fields_set`), plus `description: str | None = None`:
+  - `{"name": null}` and `{"visibility": null}` -> **`422 validation_error`**, rejected directly by **Pydantic field validation** because `name` and `visibility` are declared non-nullable.
+  - `@field_validator("description", mode="before")` normalizes `None`, `""`, and whitespace-only strings (`"   "`) to `None`, and strips outer whitespace from non-empty descriptions **before** field-level `max_length=1000` is applied (so a padded `description` > `1,000` raw characters whose stripped value is `<= 1,000` characters is accepted, while a stripped value > `1,000` characters -> **`422 validation_error`**).
+  - `@model_validator(mode="after")` inspects `model_fields_set` to reject an empty PATCH payload `{}` (`len(model_fields_set) == 0` -> **`422 validation_error`**).
+  - Omitted fields -> absent from `model_fields_set`, so existing database values remain unchanged.
+  - Invalid `visibility` or unknown fields (`extra="forbid"`) -> **`422 validation_error`**.
+  - Endpoint returns authoritative updated **`200 PlaylistDetail`**.
+- `PlaylistSummary`: `{ id: UUID, owner_id: UUID, owner_display_name: str, name: str, description: str | None, visibility: Literal["private", "public"], is_owner: bool, track_count: int, created_at: datetime, updated_at: datetime }` (where `track_count` counts **only** rows whose joined `Track.status == "published"`).
+- `PlaylistTrackItem`: `{ track: TrackSummary, position: int, added_at: datetime }` (where `position` is the **actual database `PlaylistTrack.position`**, never synthesized array indices).
+- `PlaylistDetail(PlaylistSummary)`: `{ ..., tracks: list[PlaylistTrackItem] }` — includes only `Track.status == "published"` tracks ordered by `PlaylistTrack.position ASC` (with `track_count` matching the visible published count).
+- `PlaylistTrackAddRequest` (`extra="forbid"`): `{ track_id: UUID }`. Endpoint returns **`201 PlaylistTrackItem`** for the newly inserted track.
+- `PlaylistReorderRequest` (`extra="forbid"`): `{ track_ids: list[UUID] }` (Pydantic validator rejects duplicate UUIDs in `track_ids` with `422 validation_error`). Endpoint returns authoritative updated **`200 PlaylistDetail`**.
+- **Paginated Owned Playlists (`GET /me/playlists`):**
+  - Scoped strictly to `Playlist.owner_id == current_user.id`, ordered deterministically by `Playlist.updated_at DESC, Playlist.id ASC`, paginated via `PaginatedResponse[PlaylistSummary]` (`page >= 1`, `1 <= page_size <= 50`).
+  - `owner_display_name` is sourced from `current_user.display_name` (avoiding unnecessary `Playlist.owner` loading; `is_owner = True`), while `track_count` aggregates only `Track.status == "published"` rows in a single query (`LEFT OUTER JOIN` on `PlaylistTrack` + `Track` with `Track.status == "published"` or correlated aggregation for the listed playlists—zero N+1 queries) alongside a separate bounded total-count query (`WHERE owner_id = current_user.id`). Preserves `lazy="raise"` on `Playlist.owner` and `Playlist.tracks`.
+  - Sets `Cache-Control: private, no-store` and `Pragma: no-cache` on `200 OK` responses (Option A).
+- **Playlist Detail Loading (`GET /playlists/{playlist_id}`):**
+  - Explicitly eager-loads `Playlist.owner` (via `selectinload`) and fetches visible published `PlaylistTrack` rows joined with `Track.status == "published"` ordered by `PlaylistTrack.position ASC`, chaining `selectinload` into `Track.album`, `Track.artist_credits -> TrackArtist.artist`, and `Track.track_genres -> TrackGenre.genre` so `map_track_summary` executes with zero lazy loads (`lazy="raise"`). Sets `Cache-Control: private, no-store` and `Pragma: no-cache` on both `200` and `404`.
 
 #### Playback Events & History (`modules/playback/schemas.py`)
 - `PlayEventSource = Literal["home", "album", "artist", "search", "playlist", "liked", "recently_played", "queue", "player"]`
@@ -281,34 +295,42 @@ Every state-changing (`POST`, `PUT`, `PATCH`, `DELETE`) M5 route enforces `requi
 
 ---
 
-## 5. Transaction-Safe Playlist Reordering Algorithm
+## 5. Transaction-Safe Playlist Reordering & Concurrency Rules
 
-### 5.1 Positive-Offset Protocol (`PUT /playlists/{playlist_id}/tracks/order`)
+### 5.1 Request-Scoped `AsyncSession` Transaction Pattern
+- FastAPI injects a single request-scoped `AsyncSession` (`get_db_session` in `backend/app/core/database.py`, `expire_on_commit=False`) shared by `AuthService.resolve_session` (`auth/dependencies.py`) and downstream domain services.
+- When `resolve_session` queries `sessions` and skips writing `last_seen_at` (`< 300s` throttle), SQLAlchemy's autobegin behavior leaves `db_session.in_transaction() == True` upon entry to `PlaylistsService`.
+- **Mandatory `LibraryService` Pattern:** `PlaylistsService` MUST **never** blindly invoke `async with self._db.begin():` (which raises `InvalidRequestError` when a transaction is already begun) and MUST **never** open a second independent `AsyncSession` to work around it:
+  - **Read-only operations** (`GET /me/playlists`, `GET /playlists/{playlist_id}`) execute inside the request session without committing.
+  - **Write operations** (`POST /playlists`, `PATCH /playlists/{id}`, `DELETE /playlists/{id}`, `POST /playlists/{id}/tracks`, `DELETE /playlists/{id}/tracks/{track_id}`, `PUT /playlists/{id}/tracks/order`) reuse the existing autobegun request transaction, call `await self._db.rollback()` **before** raising any business `AppError` once a transaction/row lock is active (releasing `FOR UPDATE` locks immediately rather than holding them until request teardown) and on database exceptions, and call `await self._db.commit()` once all mutations succeed.
+  - **Authoritative Returned Timestamps (`expire_on_commit=False`):** Core SQL updates to `playlist_tracks` do not trigger ORM `Playlist.updated_at` `onupdate=func.now()`, and `expire_on_commit=False` retains stale pre-commit attributes unless updated cleanly. Write methods explicitly bump `playlists.updated_at = func.now()` on actual mutations and use `RETURNING` / `refresh` / re-query after write/commit so returned `PlaylistDetail.updated_at` is authoritative (`PATCH`, reorder, and `POST /playlists`).
 
-PostgreSQL validates non-deferrable `UNIQUE (playlist_id, position)` constraints **row-by-row** during `UPDATE` execution, and `CHECK (position >= 0)` forbids temporary negative positions. Reordering therefore executes inside a single database transaction as follows:
+### 5.2 Positive-Offset Protocol (`PUT /playlists/{playlist_id}/tracks/order`)
 
-1. **Begin transaction** on `AsyncSession` (or savepoint/explicit transaction boundary).
+PostgreSQL validates non-deferrable `UNIQUE (playlist_id, position)` constraints **row-by-row** during `UPDATE` execution, and `CHECK (position >= 0)` forbids temporary negative positions. Reordering therefore executes inside the active request database transaction as follows (rolling back explicitly before raising any `AppError` or on unexpected error):
+
+1. **Enter mutation** using the active autobegun request `AsyncSession` (no nested `self._db.begin()`).
 2. **Lock parent playlist row:**
    ```sql
    SELECT id, owner_id, visibility FROM playlists WHERE id = :playlist_id FOR UPDATE;
    ```
-   - Missing or non-owner `private` -> rollback & raise `404 playlist_not_found`.
-   - Non-owner `public` -> rollback & raise `403 playlist_forbidden`.
+   - Missing or non-owner `private` -> `await self._db.rollback()` & raise `404 playlist_not_found`.
+   - Non-owner `public` -> `await self._db.rollback()` & raise `403 playlist_forbidden`.
 3. **Load existing playlist rows** (`SELECT pt.track_id, pt.position, t.status FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id WHERE pt.playlist_id = :playlist_id ORDER BY pt.position ASC`).
    - Partition into `published_rows` (`status == 'published'`) and `hidden_rows` (`status != 'published'`, if any track was archived/unpublished after being added).
 4. **Validate exact-set completeness:**
    - Reject duplicate IDs in `payload.track_ids` (`422 validation_error` in schema).
    - Compare `payload.track_ids` against `[row.track_id for row in published_rows]`:
-     - If `len(payload.track_ids) != len(published_rows)` or `set(payload.track_ids) != {r.track_id for r in published_rows}` (missing IDs, extra IDs, or unknown track IDs): rollback & raise **`409 Conflict`** (`code: "playlist_tracks_mismatch"`, `"Submitted track_ids do not match current playlist tracks"`).
+     - If `len(payload.track_ids) != len(published_rows)` or `set(payload.track_ids) != {r.track_id for r in published_rows}` (missing IDs, extra IDs, hidden archived IDs, or unknown track IDs): `await self._db.rollback()` & raise **`409 Conflict`** (`code: "playlist_tracks_mismatch"`, `"Submitted track_ids do not match current playlist tracks"`).
 5. **Empty / zero-visible-track shortcut:**
-   - If `len(published_rows) == 0` and `len(hidden_rows) == 0`: no `UPDATE` needed; return current empty `PlaylistDetail` (`200`).
-   - If `len(published_rows) == 0` and `len(hidden_rows) > 0`: return empty visible `PlaylistDetail` (`200`) without leaking hidden rows.
+   - If `len(published_rows) == 0` and `len(hidden_rows) == 0`: return current empty `PlaylistDetail` (`200`) (`rollback()` / no write needed).
+   - If `len(published_rows) == 0` and `len(hidden_rows) > 0`: return empty visible `PlaylistDetail` (`200`) without leaking hidden rows or modifying their positions.
 6. **Compute safe positive offset & concrete `INT4` overflow guard:**
    - Let `PG_INT4_MAX = 2_147_483_647` and `MAX_SAFE_PLAYLIST_POSITION = (PG_INT4_MAX - 1) // 2` (`1_073_741_823`).
    - Let `max_pos = max(row.position for row in all_rows)`.
-   - Compute `offset = max_pos + 1` (always `>= 1`).
-   - **Concrete overflow policy:** Verify all intermediate Phase 1 values (`max_pos + offset = 2 * max_pos + 1`) fit inside PostgreSQL `INTEGER` (`<= PG_INT4_MAX`, i.e., `max_pos <= MAX_SAFE_PLAYLIST_POSITION`). If `max_pos > MAX_SAFE_PLAYLIST_POSITION`, **abort immediately before executing any position updates** and raise **`409 Conflict`** (`code: "playlist_position_space_exhausted"`, `"Playlist position range exhausted"`).
-   - **Equivalent append guard:** Before appending a new track in `POST /playlists/{id}/tracks` (under `SELECT ... FOR UPDATE`), compute `next_pos = max_pos + 1` (or `0` if empty). If `next_pos > MAX_SAFE_PLAYLIST_POSITION`, reject **before inserting** with **`409 Conflict`** (`code: "playlist_position_space_exhausted"`). This guarantees no append can ever create a position that cannot be safely reordered.
+   - Compute `offset = max_pos + 1` in Python (always `>= 1`).
+   - **Concrete overflow policy:** Verify all intermediate Phase 1 values (`max_pos + offset = 2 * max_pos + 1`) fit inside PostgreSQL `INTEGER` (`<= PG_INT4_MAX`, i.e., `max_pos <= MAX_SAFE_PLAYLIST_POSITION`). Reorder succeeds when `max_pos == 1_073_741_823`. If `max_pos > MAX_SAFE_PLAYLIST_POSITION`, **roll back and abort immediately before executing either position update phase** and raise **`409 Conflict`** (`code: "playlist_position_space_exhausted"`, `"Playlist position range exhausted"`).
+   - **Equivalent append guard:** Before appending a new track in `POST /playlists/{id}/tracks` (under `SELECT ... FOR UPDATE`), query raw `SELECT MAX(position) FROM playlist_tracks WHERE playlist_id = :playlist_id` as `int | None` (never performing `COALESCE(MAX(position), -1) + 1` inside PostgreSQL `INTEGER` arithmetic, which would fail with `NumericValueOutOfRange` if an existing row sits near `INT4_MAX`), compute `next_pos = 0 if max_pos is None else max_pos + 1` in Python, and reject `next_pos > MAX_SAFE_PLAYLIST_POSITION` **before inserting** with rollback + **`409 Conflict`** (`code: "playlist_position_space_exhausted"`). This guarantees appends can allocate positions up to `1_073_741_823` and never create a position that cannot be safely reordered.
 7. **Phase 1 — Shift all existing rows strictly above current range:**
    ```sql
    UPDATE playlist_tracks
@@ -318,7 +340,7 @@ PostgreSQL validates non-deferrable `UNIQUE (playlist_id, position)` constraints
    - *Invariant proof:* Every old position is in `[0, max_pos]`. Every new temporary position is `old_pos + (max_pos + 1) >= max_pos + 1 > max_pos`. Regardless of the physical row visit order inside PostgreSQL, no shifted value can ever collide with an unshifted row (`<= max_pos`) or another shifted row (since `+ offset` is strictly monotonic), and every value remains `>= 1 > 0`.
 8. **Phase 2 — Assign dense final positions `0..N-1`:**
    - Build target position map: `0..K-1` for `payload.track_ids` in requested order, followed by `K..N-1` for any `hidden_rows` in their prior relative order (`N = K + len(hidden_rows)`).
-   - Execute single atomic `CASE` update (parameterized by `track_id`):
+   - Execute single atomic `CASE` update (parameterized by `track_id`, checking `result.rowcount < len(target_positions)` before committing; if lower, immediately `await self._db.rollback()` and raise **`409 Conflict`** (`code: "playlist_tracks_changed"`, `"Playlist membership changed while reordering; please retry"`) without committing partial position changes or mapping to `500`):
      ```sql
      UPDATE playlist_tracks
      SET position = CASE track_id
@@ -329,21 +351,33 @@ PostgreSQL validates non-deferrable `UNIQUE (playlist_id, position)` constraints
      WHERE playlist_id = :playlist_id;
      ```
    - *Invariant proof:* Because `N` distinct non-negative integers fit inside `[0, max_pos]`, `N <= max_pos + 1 = offset`, so every final position `0..N-1` is strictly `< offset`. Thus no final position can ever collide with any not-yet-updated Phase 1 row (`>= offset`) or any other distinct final position, and every value is `>= 0`.
-9. **Touch `playlists.updated_at = now_utc` and commit.**
+9. **Touch `playlists.updated_at = func.now()`, commit, and return authoritative `PlaylistDetail`.**
 
-### 5.2 Concurrency, Quota Locking & Isolation Behavior
+### 5.3 Concurrency, Quota Locking, Membership Mutations & Track Hard-Delete Behavior
 - **Concurrent Playlist Creation Quota (`POST /playlists`, `MAX_PLAYLISTS_PER_USER = 100`):**
-  1. Begin a database transaction.
-  2. Lock the owning user row: `SELECT id FROM users WHERE id = :user_id FOR UPDATE`.
-  3. Count existing playlists: `SELECT count(*) FROM playlists WHERE owner_id = :user_id`.
-  4. If `count >= settings.max_playlists_per_user`: rollback and raise **`409 Conflict`** (`code: "playlist_limit_exceeded"`).
-  5. Insert the new `Playlist` row and commit within the same transaction.
+  1. Reuse the active request transaction (`AsyncSession`) and lock the owning user row: `SELECT id FROM users WHERE id = :user_id FOR UPDATE`.
+  2. Count existing playlists: `SELECT count(*) FROM playlists WHERE owner_id = :user_id`.
+  3. If `count >= settings.max_playlists_per_user`: `await self._db.rollback()` and raise **`409 Conflict`** (`code: "playlist_limit_exceeded"`).
+  4. Insert the new `Playlist` row (`created_at`/`updated_at` populated cleanly), `commit()`, and return **`201 PlaylistDetail`** (`tracks: []`, `track_count: 0`).
+- **Add-Track Mutation Order (`POST /playlists/{playlist_id}/tracks`):**
+  1. Lock target playlist row (`SELECT ... FROM playlists WHERE id = :playlist_id FOR UPDATE`).
+  2. Verify exists & `_authorize_write` (`404 playlist_not_found` for missing/private non-owner; `403 playlist_forbidden` for public non-owner — rolling back before raising).
+  3. Verify `CatalogRepository.get_published_track(track_id)` is present and published (`rollback()` & raise `404 track_not_found` if not).
+  4. Count physical `playlist_tracks` rows for `playlist_id` (`SELECT count(*) FROM playlist_tracks WHERE playlist_id = :playlist_id`): if `>= settings.max_playlist_tracks`, `rollback()` & raise `409 playlist_track_limit_exceeded`.
+  5. Query raw `MAX(position)` as `int | None`, compute `next_pos = 0 if max_pos is None else max_pos + 1` in Python, and reject `next_pos > MAX_SAFE_PLAYLIST_POSITION` with `rollback()` + `409 playlist_position_space_exhausted`.
+  6. Insert `PlaylistTrack(playlist_id=..., track_id=..., position=next_pos, added_by=current_user.id)` and `flush()`. On `IntegrityError`, roll back and inspect SQLSTATE / constraint name (matching `auth/repository.py`): map `23505` on `pk_playlist_tracks` to `409 playlist_track_exists`, while letting FK (`23503`) or unexpected integrity errors propagate cleanly instead of masking them as duplicate membership.
+  7. Explicitly bump `playlists.updated_at = func.now()`, `commit()`, and return authoritative **`201 PlaylistTrackItem`**.
+- **Remove-Track Mutation (`DELETE /playlists/{playlist_id}/tracks/{track_id}`):**
+  1. Lock `playlists` row (`FOR UPDATE`), `_authorize_write` (`404`/`403` with `rollback()`).
+  2. Execute `DELETE FROM playlist_tracks WHERE playlist_id = :playlist_id AND track_id = :track_id` (no `Track.status` requirement so stale archived tracks can be removed idempotently).
+  3. Bump `playlists.updated_at = func.now()` **only when `result.rowcount > 0`** (a no-op idempotent delete must not alter `updated_at`), `commit()`, and return `204 No Content`.
 - **Consistent Lock Ordering:**
   - `POST /playlists` locks only the `users` row (`FOR UPDATE`).
   - All playlist mutations (`PATCH /playlists/{id}`, `DELETE /playlists/{id}`, `POST /playlists/{id}/tracks`, `DELETE /playlists/{id}/tracks/{track_id}`, `PUT /playlists/{id}/tracks/order`) lock only the target `playlists` row (`SELECT ... FROM playlists WHERE id = :id FOR UPDATE`) **before** reading or mutating `playlist_tracks` (never acquiring a `users` lock after a `playlists` lock; if ever combined, strict lock order is `users` -> `playlists` -> `playlist_tracks`).
   - Locking the parent `playlists` row as a single-row mutex eliminates circular deadlocks between concurrent reorders and concurrent add/remove operations.
-- **Isolation & Rollback:** Under PostgreSQL default `READ COMMITTED`, a concurrent writer blocked on `FOR UPDATE` wakes up after the first transaction commits and sees the newly committed `playlist_tracks` rows—returning `409 playlist_tracks_mismatch` if a concurrent add/remove invalidated the second client's `track_ids` snapshot. Any exception between Phase 1 and Phase 2 rolls back atomically, restoring pre-reorder positions with zero partial state.
-- **Add-track position assignment:** `POST /playlists/{id}/tracks` computes `next_pos = COALESCE(MAX(position), -1) + 1` (never `COUNT(*)`, which breaks after deletions leave sparse positions) under the `FOR UPDATE` lock and enforces `next_pos <= MAX_SAFE_PLAYLIST_POSITION` (`409 playlist_position_space_exhausted`).
+- **Isolation, Rollback & Concurrent `DELETE FROM tracks` (`ON DELETE CASCADE`):**
+  - Under PostgreSQL default `READ COMMITTED`, a concurrent playlist writer blocked on `playlists FOR UPDATE` wakes up after the first transaction commits and sees the newly committed `playlist_tracks` rows—returning `409 playlist_tracks_mismatch` if a concurrent add/remove invalidated the second client's `track_ids` snapshot. Any exception between Phase 1 and Phase 2 rolls back atomically, restoring pre-reorder positions with zero partial state.
+  - **Track hard-delete boundary:** The `playlist_tracks.track_id -> tracks.id ON DELETE CASCADE` foreign key deletes membership rows directly when a `tracks` row is hard-deleted without taking `playlists FOR UPDATE`, so `playlists FOR UPDATE` does **not** serialize unrelated `DELETE FROM tracks`. On `POST /playlists/{id}/tracks`, an unserialized concurrent track deletion triggers FK violation (`23503`), which must roll back and propagate through normal error handling rather than returning `409 playlist_track_exists`. On `PUT /playlists/{id}/tracks/order`, if a concurrent hard deletion removed membership rows mid-reorder (`result.rowcount < len(target_positions)` in Phase 2), the service rolls back the entire reorder transaction and raises **`409 Conflict`** (`code: "playlist_tracks_changed"`, `"Playlist membership changed while reordering; please retry"`), never committing partial changes or mapping that concurrency conflict to `500` while preserving distinct handling for unrelated DB integrity failures.
 
 ---
 
@@ -466,5 +500,11 @@ export const libraryQueryKeys = {
 - **Logging Redaction:** `SensitiveDataFilter` continues scrubbing cookies/CSRF tokens/auth headers; M5 routes log only UUIDs (`user_id`, `playlist_id`, `track_id`) and outcomes, never raw cookies or user emails.
 - **Single-Worker MVP Constraint (ADR-005):** The new per-user `playback_events` rate limiter shares `RATE_LIMIT_MAX_TOTAL_BUCKETS=20000` in process memory (`--workers 1`), leaving all M4 production rate-limit settings unchanged.
 - **Resolved Decisions & Tunable Defaults:**
-  - *Resolved:* Migration numbering (`0004` M5 / `0005` M6); omit `playlists.cover_key` in M5; omit `play_events.ended_at` in M5; server `play_events.created_at` as authoritative recency timestamp; complete canonical payload `409` idempotency contract; `Map<userId, Set<AbortController>>` telemetry cancellation + bounded `5xx`/network retry policy (`Retry-After` on `503`, no retry on permanent `4xx`); `Cache-Control: private, no-store` + `Pragma: no-cache` on **every** `GET /playlists/{id}` response (both `200` and `404` via `AppError.headers`) and on `200 OK` responses of `GET /me/*` endpoints (Option A); strict `clearAuthState`/`completeAuthSessionTransition` cache privacy; `users` `FOR UPDATE` quota check; strictly per-user `30/60s` event rate limit across the 7-limiter M5 target; concrete `409 playlist_position_space_exhausted` overflow guard; `404` non-disclosing response for private playlists vs `403` for non-owner public writes; collapsed latest-occurrence `/me/recently-played`; invalidation-based cache updates + accessible Move Up/Down reorder buttons; `GET /me/liked-tracks/ids` helper for `TrackRow` heart state.
+  - *Resolved (M5.1 / M5.2 / M5 Planning):* Migration numbering (`0004` M5 / `0005` M6); omit `playlists.cover_key` in M5; omit `play_events.ended_at` in M5; server `play_events.created_at` as authoritative recency timestamp; complete canonical payload `409` idempotency contract; `Map<userId, Set<AbortController>>` telemetry cancellation + bounded `5xx`/network retry policy (`Retry-After` on `503`, no retry on permanent `4xx`); `Cache-Control: private, no-store` + `Pragma: no-cache` on **every** `GET /playlists/{id}` response (both `200` and `404` via `AppError.headers`) and on `200 OK` responses of `GET /me/*` endpoints (Option A); strict `clearAuthState`/`completeAuthSessionTransition` cache privacy; `users` `FOR UPDATE` quota check; strictly per-user `30/60s` event rate limit across the 7-limiter M5 target; concrete `409 playlist_position_space_exhausted` overflow guard; `404` non-disclosing response for private playlists vs `403` for non-owner public writes; collapsed latest-occurrence `/me/recently-played`; invalidation-based cache updates + accessible Move Up/Down reorder buttons; `GET /me/liked-tracks/ids` helper for `TrackRow` heart state.
+  - *Resolved in Specification by Stage 0 Decisions (Pending `M5.3` Implementation):*
+    - **`M5.3-01` (`AsyncSession` transaction pattern):** Reuse the autobegun request session via explicit `commit()`/`rollback()` (`LibraryService` pattern) and explicit `rollback()` before raising business `AppError`s after row locks; forbid nested `self._db.begin()` and second sessions.
+    - **`M5.3-02` (Authz before track lookup):** `POST /playlists/{id}/tracks` locks `playlists` and enforces `_authorize_write` (`404`/`403`) before `get_published_track`.
+    - **`M5.3-03` (Explicit endpoint contracts):** `POST /playlists` -> `201 PlaylistDetail`; `GET /me/playlists` -> `200 PaginatedResponse[PlaylistSummary]`; `GET /playlists/{id}`, `PATCH /playlists/{id}`, `PUT /playlists/{id}/tracks/order` -> `200 PlaylistDetail`; `POST /playlists/{id}/tracks` -> `201 PlaylistTrackItem`; `DELETE` endpoints -> `204 No Content`.
+    - **`M5.3-04` (`PATCH` validation):** `PlaylistUpdateRequest` declares `name` and `visibility` non-nullable so explicit `{"name": null}` and `{"visibility": null}` are rejected directly by Pydantic field validation (`422`); `@field_validator("description", mode="before")` normalizes `None`, `""`, and whitespace-only strings to `None` and strips outer whitespace before field-level `max_length=1000`; and `@model_validator(mode="after")` inspects `model_fields_set` to reject empty `{}` payloads (`422`) while leaving omitted fields unchanged.
+    - *P2 & Safe-Bound Clarifications:* `GET /me/playlists` aggregates `published` `track_count` (`ORDER BY updated_at DESC, id ASC`, no N+1); `MAX_PLAYLIST_TRACKS = 500` caps physical `playlist_tracks` rows with `>= 1` `Settings` validation and no extra config upper bound (authoritative `MAX_SAFE_PLAYLIST_POSITION = 1_073_741_823` checks guard append/reorder); `PlaylistDetail.tracks` preserves actual DB `position` ordered ascending; Python `MAX(position) + 1` avoids SQL `INT4` overflow; `23505` (`pk_playlist_tracks`) vs `23503` (FK) differentiation; explicit parent `updated_at` bump on actual mutations (not no-op deletes) + authoritative post-write refresh; `PUT /tracks/order` declared before `DELETE /tracks/{track_id}`; Phase 2 reorder `rowcount < len(target_positions)` rolls back and returns `409 playlist_tracks_changed` (distinguished from unrelated integrity errors).
   - *Open Parameter Tuning (recommended defaults provided):* `PLAY_EVENTS_RETENTION_DAYS=90`, `MAX_PLAYLISTS_PER_USER=100`, `MAX_PLAYLIST_TRACKS=500`, `PLAYBACK_EVENTS_RATE_LIMIT=30/60s`—configurable in `Settings` without schema changes.
