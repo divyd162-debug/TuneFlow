@@ -70,6 +70,9 @@ class Settings(BaseSettings):
     argon2_acquire_timeout_seconds: float = 2.0
     argon2_execution_timeout_seconds: float = 5.0
 
+    max_playlists_per_user: int = 100
+    max_playlist_tracks: int = 500
+
     @field_validator("trusted_proxy_ips", mode="before")
     @classmethod
     def parse_trusted_proxies(cls, value: str | list[str]) -> list[str]:
@@ -240,6 +243,15 @@ class Settings(BaseSettings):
             raise ValueError("ARGON2_ACQUIRE_TIMEOUT_SECONDS must be positive")
         if self.argon2_execution_timeout_seconds <= 0:
             raise ValueError("ARGON2_EXECUTION_TIMEOUT_SECONDS must be positive")
+        return self
+
+    @model_validator(mode="after")
+    def validate_playlist_settings(self) -> "Settings":
+        """Validate positive playlist and track capacity limits without artificial upper caps."""
+        if self.max_playlists_per_user < 1:
+            raise ValueError("MAX_PLAYLISTS_PER_USER must be >= 1")
+        if self.max_playlist_tracks < 1:
+            raise ValueError("MAX_PLAYLIST_TRACKS must be >= 1")
         return self
 
 

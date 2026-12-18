@@ -2,6 +2,9 @@ import io
 import json
 import logging
 
+import pytest
+from pydantic import ValidationError
+
 from app.core.config import Settings
 from app.core.logging import (
     JsonLogFormatter,
@@ -18,6 +21,37 @@ def test_settings_parses_comma_separated_trusted_proxies() -> None:
 def test_settings_normalizes_postgres_url_dialect() -> None:
     settings = Settings(database_url="postgresql://user:pass@localhost:5432/tuneflow")
     assert settings.database_url == "postgresql+psycopg://user:pass@localhost:5432/tuneflow"
+
+
+def test_settings_playlist_limits_defaults_and_positive_values() -> None:
+    defaults = Settings()
+    assert defaults.max_playlists_per_user == 100
+    assert defaults.max_playlist_tracks == 500
+
+    custom = Settings(max_playlists_per_user=1, max_playlist_tracks=25)
+    assert custom.max_playlists_per_user == 1
+    assert custom.max_playlist_tracks == 25
+
+    large = Settings(max_playlists_per_user=10_000_000, max_playlist_tracks=2_500_000_000)
+    assert large.max_playlists_per_user == 10_000_000
+    assert large.max_playlist_tracks == 2_500_000_000
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_msg"),
+    [
+        ({"max_playlists_per_user": 0}, "MAX_PLAYLISTS_PER_USER must be >= 1"),
+        ({"max_playlists_per_user": -1}, "MAX_PLAYLISTS_PER_USER must be >= 1"),
+        ({"max_playlist_tracks": 0}, "MAX_PLAYLIST_TRACKS must be >= 1"),
+        ({"max_playlist_tracks": -50}, "MAX_PLAYLIST_TRACKS must be >= 1"),
+    ],
+)
+def test_settings_playlist_limits_reject_zero_and_negative(
+    kwargs: dict[str, int],
+    expected_msg: str,
+) -> None:
+    with pytest.raises(ValidationError, match=expected_msg):
+        Settings(**kwargs)
 
 
 def test_redact_sensitive_text_masks_secrets_and_signatures() -> None:
