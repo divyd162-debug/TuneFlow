@@ -16,6 +16,7 @@ from app.modules.playlists.repository import PlaylistsRepository
 from app.modules.playlists.schemas import (
     PlaylistCreateRequest,
     PlaylistDetail,
+    PlaylistReorderRequest,
     PlaylistSummary,
     PlaylistTrackItem,
     PlaylistUpdateRequest,
@@ -367,6 +368,119 @@ class PlaylistsService:
                 await self._playlists.touch_playlist_updated_at(playlist_id)
 
             await self._db.commit()
+        except Exception:
+            await self._db.rollback()
+            raise
+
+    async def reorder_playlist_tracks(
+        self,
+        *,
+        playlist_id: uuid.UUID,
+        actor_id: uuid.UUID,
+        request: PlaylistReorderRequest,
+    ) -> PlaylistDetail:
+        """Atomically reorder published tracks via a two-phase positive-offset update."""
+        try:
+            locked = await self._playlists.lock_playlist(playlist_id)
+            _authorize_write(locked, actor_id)
+
+            all_rows = await self._playlists.list_playlist_tracks_for_reorder(playlist_id)
+            published_ids = [
+                track_id for track_id, _, track_status in all_rows if track_status == "published"
+            ]
+            hidden_ids = [
+                track_id for track_id, _, track_status in all_rows if track_status != "published"
+            ]
+
+            submitted_ids = request.track_ids
+            if len(submitted_ids) != len(set(submitted_ids)):
+                raise AppError(
+                    status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    "validation_error",
+                    "track_ids must not contain duplicate track UUIDs",
+                )
+
+            if len(submitted_ids) != len(published_ids) or set(submitted_ids) != set(published_ids):
+                raise AppError(
+                    status.HTTP_409_CONFLICT,
+                    "playlist_tracks_mismatch",
+                    "Submitted track_ids do not match current playlist tracks",
+                )
+
+            if not published_ids:
+                refreshed = await self._playlists.get_playlist_with_owner(playlist_id)
+                if refreshed is None:
+                    raise AppError(
+                        status.HTTP_404_NOT_FOUND,
+                        "playlist_not_found",
+                        "Playlist not found",
+                    )
+                detail = _build_playlist_detail(
+                    refreshed,
+                    owner_display_name=refreshed.owner.display_name,
+                    is_owner=True,
+                    tracks=[],
+                )
+                await self._db.rollback()
+                return detail
+
+            max_pos = await self._playlists.get_max_track_position(playlist_id)
+            if max_pos is None:
+                raise AppError(
+                    status.HTTP_409_CONFLICT,
+                    "playlist_tracks_changed",
+                    "Playlist membership changed while reordering; please retry",
+                )
+            if max_pos > MAX_SAFE_PLAYLIST_POSITION:
+                raise AppError(
+                    status.HTTP_409_CONFLICT,
+                    "playlist_position_space_exhausted",
+                    "Playlist position range exhausted",
+                )
+
+            offset = max_pos + 1
+            shifted_count = await self._playlists.shift_playlist_track_positions(
+                playlist_id=playlist_id,
+                offset=offset,
+            )
+            if shifted_count != len(all_rows):
+                raise AppError(
+                    status.HTTP_409_CONFLICT,
+                    "playlist_tracks_changed",
+                    "Playlist membership changed while reordering; please retry",
+                )
+
+            target_positions: dict[uuid.UUID, int] = {
+                track_id: idx for idx, track_id in enumerate([*submitted_ids, *hidden_ids])
+            }
+            assigned_count = await self._playlists.assign_playlist_track_positions(
+                playlist_id=playlist_id,
+                target_positions=target_positions,
+            )
+            if assigned_count != len(target_positions):
+                raise AppError(
+                    status.HTTP_409_CONFLICT,
+                    "playlist_tracks_changed",
+                    "Playlist membership changed while reordering; please retry",
+                )
+
+            await self._playlists.touch_playlist_updated_at(playlist_id)
+            refreshed = await self._playlists.get_playlist_with_owner(playlist_id)
+            if refreshed is None:
+                raise AppError(
+                    status.HTTP_404_NOT_FOUND,
+                    "playlist_not_found",
+                    "Playlist not found",
+                )
+            tracks = await self._playlists.list_published_playlist_tracks(playlist_id)
+            detail = _build_playlist_detail(
+                refreshed,
+                owner_display_name=refreshed.owner.display_name,
+                is_owner=True,
+                tracks=tracks,
+            )
+            await self._db.commit()
+            return detail
         except Exception:
             await self._db.rollback()
             raise

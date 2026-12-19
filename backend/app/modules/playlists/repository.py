@@ -3,7 +3,7 @@
 import uuid
 from typing import Any, cast
 
-from sqlalchemy import and_, delete, func, select, update
+from sqlalchemy import and_, case, delete, func, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -111,6 +111,7 @@ class PlaylistsRepository:
                 .selectinload(TrackGenre.genre),
             )
             .order_by(PlaylistTrack.position.asc())
+            .execution_options(populate_existing=True)
         )
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
@@ -195,6 +196,57 @@ class PlaylistsRepository:
         stmt = delete(PlaylistTrack).where(
             PlaylistTrack.playlist_id == playlist_id,
             PlaylistTrack.track_id == track_id,
+        )
+        result = cast(CursorResult[Any], await self._session.execute(stmt))
+        return int(result.rowcount or 0)
+
+    async def list_playlist_tracks_for_reorder(
+        self,
+        playlist_id: uuid.UUID,
+    ) -> list[tuple[uuid.UUID, int, str]]:
+        """Return (track_id, position, track_status) rows ordered by position ascending."""
+        stmt = (
+            select(PlaylistTrack.track_id, PlaylistTrack.position, Track.status)
+            .join(Track, Track.id == PlaylistTrack.track_id)
+            .where(PlaylistTrack.playlist_id == playlist_id)
+            .order_by(PlaylistTrack.position.asc())
+        )
+        rows = (await self._session.execute(stmt)).all()
+        return [
+            (track_id, int(position), str(track_status))
+            for track_id, position, track_status in rows
+        ]
+
+    async def shift_playlist_track_positions(
+        self,
+        *,
+        playlist_id: uuid.UUID,
+        offset: int,
+    ) -> int:
+        """Phase 1 reorder update: shift all membership positions by a positive offset."""
+        stmt = (
+            update(PlaylistTrack)
+            .where(PlaylistTrack.playlist_id == playlist_id)
+            .values(position=PlaylistTrack.position + offset)
+            .execution_options(synchronize_session=False)
+        )
+        result = cast(CursorResult[Any], await self._session.execute(stmt))
+        return int(result.rowcount or 0)
+
+    async def assign_playlist_track_positions(
+        self,
+        *,
+        playlist_id: uuid.UUID,
+        target_positions: dict[uuid.UUID, int],
+    ) -> int:
+        """Phase 2 reorder update: assign dense final positions using a single CASE statement."""
+        if not target_positions:
+            return 0
+        stmt = (
+            update(PlaylistTrack)
+            .where(PlaylistTrack.playlist_id == playlist_id)
+            .values(position=case(target_positions, value=PlaylistTrack.track_id))
+            .execution_options(synchronize_session=False)
         )
         result = cast(CursorResult[Any], await self._session.execute(stmt))
         return int(result.rowcount or 0)

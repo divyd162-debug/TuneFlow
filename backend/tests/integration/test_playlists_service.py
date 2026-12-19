@@ -1,11 +1,12 @@
 import asyncio
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import delete, func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import delete, func, select, text
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
@@ -19,7 +20,11 @@ from app.modules.auth.repository import AuthRepository
 from app.modules.auth.service import AuthService
 from app.modules.catalog.repository import CatalogRepository
 from app.modules.playlists.repository import PlaylistsRepository
-from app.modules.playlists.schemas import PlaylistCreateRequest, PlaylistUpdateRequest
+from app.modules.playlists.schemas import (
+    PlaylistCreateRequest,
+    PlaylistReorderRequest,
+    PlaylistUpdateRequest,
+)
 from app.modules.playlists.service import (
     MAX_SAFE_PLAYLIST_POSITION,
     PG_INT4_MAX,
@@ -1145,3 +1150,1344 @@ async def test_add_track_concurrent_hard_delete_propagates_fk_23503(
     assert await _count_tracks(db_session, playlist.id) == 0
     refreshed = await _get_playlist_fresh(db_session, playlist.id)
     assert refreshed.updated_at == frozen_ts
+
+
+# ---------------------------------------------------------------------------
+# Slice C2: Reordering, exact-set validation, overflow, rollback, concurrency
+# ---------------------------------------------------------------------------
+
+
+async def _get_track_positions(
+    db_session: AsyncSession,
+    playlist_id: uuid.UUID,
+) -> list[tuple[uuid.UUID, int]]:
+    rows = (
+        await db_session.execute(
+            select(PlaylistTrack.track_id, PlaylistTrack.position)
+            .where(PlaylistTrack.playlist_id == playlist_id)
+            .order_by(PlaylistTrack.position.asc())
+        )
+    ).all()
+    return [(track_id, int(pos)) for track_id, pos in rows]
+
+
+async def test_reorder_tracks_persists_dense_order_and_returns_fresh_detail(
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+) -> None:
+    await seed_catalog(db_session, verify_media=False)
+    owner = await _create_user(db_session, "reorder-owner")
+    service = _build_service(db_session)
+
+    created = await service.create_playlist(
+        owner_id=owner.id,
+        request=PlaylistCreateRequest(name="Reorder Mix", visibility="private"),
+    )
+    t1, t2, t3 = _id("track:1"), _id("track:2"), _id("track:3")
+    await service.add_track_to_playlist(playlist_id=created.id, actor_id=owner.id, track_id=t1)
+    await service.add_track_to_playlist(playlist_id=created.id, actor_id=owner.id, track_id=t2)
+    await service.add_track_to_playlist(playlist_id=created.id, actor_id=owner.id, track_id=t3)
+
+    # Load PlaylistTrack ORM instances into db_session identity map without expunging
+    # to verify list_published_playlist_tracks uses populate_existing=True after Core UPDATEs.
+    cached_rows = (
+        await db_session.scalars(
+            select(PlaylistTrack).where(PlaylistTrack.playlist_id == created.id)
+        )
+    ).all()
+    assert len(cached_rows) == 3
+
+    earlier = datetime(2025, 1, 10, 0, 0, 0, tzinfo=UTC)
+    pl_row = await _get_playlist_fresh(db_session, created.id)
+    pl_row.updated_at = earlier
+    await db_session.commit()
+
+    detail = await service.reorder_playlist_tracks(
+        playlist_id=created.id,
+        actor_id=owner.id,
+        request=PlaylistReorderRequest(track_ids=[t3, t1, t2]),
+    )
+
+    assert detail.id == created.id
+    assert detail.owner_id == owner.id
+    assert detail.owner_display_name == owner.display_name
+    assert detail.is_owner is True
+    assert detail.track_count == 3
+    assert [(item.track.id, item.position) for item in detail.tracks] == [
+        (t3, 0),
+        (t1, 1),
+        (t2, 2),
+    ]
+    assert len(detail.tracks[2].track.artists) == 2
+    assert len(detail.tracks[2].track.genres) >= 1
+    assert detail.tracks[2].track.album.title
+    assert detail.updated_at > earlier
+
+    session_factory = async_sessionmaker(
+        bind=db_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+    async with session_factory() as verifier_session:
+        assert await _get_track_positions(verifier_session, created.id) == [
+            (t3, 0),
+            (t1, 1),
+            (t2, 2),
+        ]
+        persisted = await _get_playlist_fresh(verifier_session, created.id)
+        assert persisted.updated_at == detail.updated_at
+
+
+async def test_reorder_sparse_and_single_track_compaction(
+    db_session: AsyncSession,
+) -> None:
+    await seed_catalog(db_session, verify_media=False)
+    owner = await _create_user(db_session, "sparse-reorder-owner")
+    service = _build_service(db_session)
+
+    sparse_pl = await service.create_playlist(
+        owner_id=owner.id,
+        request=PlaylistCreateRequest(name="Sparse", visibility="private"),
+    )
+    single_pl = await service.create_playlist(
+        owner_id=owner.id,
+        request=PlaylistCreateRequest(name="Single", visibility="private"),
+    )
+    t1, t2, t3, t4 = _id("track:1"), _id("track:2"), _id("track:3"), _id("track:4")
+    db_session.add_all(
+        [
+            PlaylistTrack(playlist_id=sparse_pl.id, track_id=t1, position=2),
+            PlaylistTrack(playlist_id=sparse_pl.id, track_id=t2, position=9),
+            PlaylistTrack(playlist_id=sparse_pl.id, track_id=t3, position=42),
+            PlaylistTrack(playlist_id=single_pl.id, track_id=t1, position=7),
+        ]
+    )
+    await db_session.flush()
+    earlier = datetime(2025, 1, 11, 0, 0, 0, tzinfo=UTC)
+    for pid in (sparse_pl.id, single_pl.id):
+        row = await _get_playlist_fresh(db_session, pid)
+        row.updated_at = earlier
+    await db_session.commit()
+
+    sparse_detail = await service.reorder_playlist_tracks(
+        playlist_id=sparse_pl.id,
+        actor_id=owner.id,
+        request=PlaylistReorderRequest(track_ids=[t2, t3, t1]),
+    )
+    assert [(item.track.id, item.position) for item in sparse_detail.tracks] == [
+        (t2, 0),
+        (t3, 1),
+        (t1, 2),
+    ]
+    assert sparse_detail.updated_at > earlier
+    assert await _get_track_positions(db_session, sparse_pl.id) == [(t2, 0), (t3, 1), (t1, 2)]
+
+    # Subsequent append uses compacted MAX(position)+1 = 3.
+    appended = await service.add_track_to_playlist(
+        playlist_id=sparse_pl.id,
+        actor_id=owner.id,
+        track_id=t4,
+    )
+    assert appended.position == 3
+
+    single_detail = await service.reorder_playlist_tracks(
+        playlist_id=single_pl.id,
+        actor_id=owner.id,
+        request=PlaylistReorderRequest(track_ids=[t1]),
+    )
+    assert [(item.track.id, item.position) for item in single_detail.tracks] == [(t1, 0)]
+    assert single_detail.updated_at > earlier
+    assert await _get_track_positions(db_session, single_pl.id) == [(t1, 0)]
+
+
+async def test_reorder_exact_set_validation_and_duplicate_rejection(
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+) -> None:
+    await seed_catalog(db_session, verify_media=False)
+    owner = await _create_user(db_session, "exact-set-owner")
+    owner_id = owner.id
+    service = _build_service(db_session)
+
+    playlist = await service.create_playlist(
+        owner_id=owner_id,
+        request=PlaylistCreateRequest(name="Exact Set", visibility="private"),
+    )
+    t1, t2, t3 = _id("track:1"), _id("track:2"), _id("track:3")
+    t_draft = _id("track:10-draft")
+    t_archived = _id("track:9-archived")
+    db_session.add_all(
+        [
+            PlaylistTrack(playlist_id=playlist.id, track_id=t1, position=1),
+            PlaylistTrack(playlist_id=playlist.id, track_id=t_archived, position=3),
+            PlaylistTrack(playlist_id=playlist.id, track_id=t2, position=6),
+        ]
+    )
+    await db_session.flush()
+    frozen_ts = datetime(2025, 1, 12, 0, 0, 0, tzinfo=UTC)
+    pl_row = await _get_playlist_fresh(db_session, playlist.id)
+    pl_row.updated_at = frozen_ts
+    await db_session.commit()
+
+    # Schema-level duplicate rejection.
+    with pytest.raises(ValidationError, match="duplicate track UUIDs"):
+        PlaylistReorderRequest(track_ids=[t1, t1])
+
+    # Defensive service-level duplicate rejection even when schema validation is bypassed.
+    with pytest.raises(AppError) as dup_err:
+        await service.reorder_playlist_tracks(
+            playlist_id=playlist.id,
+            actor_id=owner_id,
+            request=PlaylistReorderRequest.model_construct(track_ids=[t1, t1]),
+        )
+    assert dup_err.value.status_code == 422
+    assert dup_err.value.code == "validation_error"
+    await _assert_playlist_unlocked(db_engine, playlist.id)
+
+    # Exact-set mismatch cases: missing, extra, unknown, hidden included, hidden substituted, empty.
+    invalid_payloads = [
+        [t1],
+        [t1, t2, t3],
+        [t1, t2, uuid.uuid4()],
+        [t1, t_archived, t2],
+        [t1, t_archived],
+        [t1, t_draft],
+        [],
+    ]
+    for bad_ids in invalid_payloads:
+        with pytest.raises(AppError) as mismatch_err:
+            await service.reorder_playlist_tracks(
+                playlist_id=playlist.id,
+                actor_id=owner_id,
+                request=PlaylistReorderRequest(track_ids=bad_ids),
+            )
+        assert mismatch_err.value.status_code == 409
+        assert mismatch_err.value.code == "playlist_tracks_mismatch"
+        assert (
+            mismatch_err.value.message == "Submitted track_ids do not match current playlist tracks"
+        )
+        await _assert_playlist_unlocked(db_engine, playlist.id)
+
+    assert await _get_track_positions(db_session, playlist.id) == [
+        (t1, 1),
+        (t_archived, 3),
+        (t2, 6),
+    ]
+    refreshed = await _get_playlist_fresh(db_session, playlist.id)
+    assert refreshed.updated_at == frozen_ts
+
+
+async def test_reorder_authorization_precedes_membership_and_catalog_reads(
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+) -> None:
+    await seed_catalog(db_session, verify_media=False)
+    owner = await _create_user(db_session, "authz-reorder-owner")
+    visitor = await _create_user(db_session, "authz-reorder-visitor")
+    owner_id = owner.id
+    visitor_id = visitor.id
+
+    setup_service = _build_service(db_session)
+    pub = await setup_service.create_playlist(
+        owner_id=owner_id,
+        request=PlaylistCreateRequest(name="Public Order", visibility="public"),
+    )
+    priv = await setup_service.create_playlist(
+        owner_id=owner_id,
+        request=PlaylistCreateRequest(name="Private Order", visibility="private"),
+    )
+    t1, t2 = _id("track:1"), _id("track:2")
+    db_session.add_all(
+        [
+            PlaylistTrack(playlist_id=pub.id, track_id=t1, position=0),
+            PlaylistTrack(playlist_id=pub.id, track_id=t2, position=1),
+            PlaylistTrack(playlist_id=priv.id, track_id=t1, position=0),
+        ]
+    )
+    await db_session.flush()
+    frozen_ts = datetime(2025, 1, 13, 0, 0, 0, tzinfo=UTC)
+    for pid in (pub.id, priv.id):
+        row = await _get_playlist_fresh(db_session, pid)
+        row.updated_at = frozen_ts
+    await db_session.commit()
+
+    class _SpyCatalog(CatalogRepository):
+        def __init__(self, session: AsyncSession) -> None:
+            super().__init__(session)
+            self.calls: list[uuid.UUID] = []
+
+        async def get_published_track(self, track_id: uuid.UUID) -> Track | None:
+            self.calls.append(track_id)
+            return await super().get_published_track(track_id)
+
+    class _SpyPlaylists(PlaylistsRepository):
+        def __init__(self, session: AsyncSession) -> None:
+            super().__init__(session)
+            self.membership_reads: int = 0
+
+        async def list_playlist_tracks_for_reorder(
+            self,
+            playlist_id: uuid.UUID,
+        ) -> list[tuple[uuid.UUID, int, str]]:
+            self.membership_reads += 1
+            return await super().list_playlist_tracks_for_reorder(playlist_id)
+
+    spy_catalog = _SpyCatalog(db_session)
+    spy_playlists = _SpyPlaylists(db_session)
+    service = _build_service(db_session, playlists_repo=spy_playlists, catalog_repo=spy_catalog)
+
+    with pytest.raises(AppError) as pub_err:
+        await service.reorder_playlist_tracks(
+            playlist_id=pub.id,
+            actor_id=visitor_id,
+            request=PlaylistReorderRequest(track_ids=[t2, t1]),
+        )
+    assert pub_err.value.status_code == 403
+    assert pub_err.value.code == "playlist_forbidden"
+    await _assert_playlist_unlocked(db_engine, pub.id)
+
+    for target_id in (priv.id, uuid.uuid4()):
+        with pytest.raises(AppError) as priv_err:
+            await service.reorder_playlist_tracks(
+                playlist_id=target_id,
+                actor_id=visitor_id,
+                request=PlaylistReorderRequest(track_ids=[]),
+            )
+        assert priv_err.value.status_code == 404
+        assert priv_err.value.code == "playlist_not_found"
+        assert priv_err.value.message == "Playlist not found"
+    await _assert_playlist_unlocked(db_engine, priv.id)
+
+    assert spy_playlists.membership_reads == 0
+    assert spy_catalog.calls == []
+    assert await _get_track_positions(db_session, pub.id) == [(t1, 0), (t2, 1)]
+    assert await _get_track_positions(db_session, priv.id) == [(t1, 0)]
+    assert (await _get_playlist_fresh(db_session, pub.id)).updated_at == frozen_ts
+    assert (await _get_playlist_fresh(db_session, priv.id)).updated_at == frozen_ts
+
+
+async def test_reorder_preserves_hidden_tracks_in_trailing_relative_order(
+    db_session: AsyncSession,
+) -> None:
+    await seed_catalog(db_session, verify_media=False)
+    owner = await _create_user(db_session, "hidden-reorder-owner")
+    service = _build_service(db_session)
+
+    playlist = await service.create_playlist(
+        owner_id=owner.id,
+        request=PlaylistCreateRequest(name="Mixed Visibility", visibility="private"),
+    )
+    t1, t2, t3 = _id("track:1"), _id("track:2"), _id("track:3")
+    t_archived = _id("track:9-archived")
+    t_draft = _id("track:10-draft")
+
+    # Interleaved sparse layout; hidden relative order is [archived@3, draft@8].
+    db_session.add_all(
+        [
+            PlaylistTrack(playlist_id=playlist.id, track_id=t1, position=0),
+            PlaylistTrack(playlist_id=playlist.id, track_id=t_archived, position=3),
+            PlaylistTrack(playlist_id=playlist.id, track_id=t2, position=5),
+            PlaylistTrack(playlist_id=playlist.id, track_id=t_draft, position=8),
+            PlaylistTrack(playlist_id=playlist.id, track_id=t3, position=12),
+        ]
+    )
+    await db_session.commit()
+
+    detail = await service.reorder_playlist_tracks(
+        playlist_id=playlist.id,
+        actor_id=owner.id,
+        request=PlaylistReorderRequest(track_ids=[t3, t1, t2]),
+    )
+    assert detail.track_count == 3
+    assert [(item.track.id, item.position) for item in detail.tracks] == [
+        (t3, 0),
+        (t1, 1),
+        (t2, 2),
+    ]
+    assert await _get_track_positions(db_session, playlist.id) == [
+        (t3, 0),
+        (t1, 1),
+        (t2, 2),
+        (t_archived, 3),
+        (t_draft, 4),
+    ]
+
+    # Second reorder confirms hidden order remains stable even when placed first in sparse setup.
+    await db_session.execute(delete(PlaylistTrack).where(PlaylistTrack.playlist_id == playlist.id))
+    db_session.add_all(
+        [
+            PlaylistTrack(playlist_id=playlist.id, track_id=t_draft, position=1),
+            PlaylistTrack(playlist_id=playlist.id, track_id=t_archived, position=4),
+            PlaylistTrack(playlist_id=playlist.id, track_id=t1, position=9),
+            PlaylistTrack(playlist_id=playlist.id, track_id=t2, position=20),
+        ]
+    )
+    await db_session.commit()
+
+    detail2 = await service.reorder_playlist_tracks(
+        playlist_id=playlist.id,
+        actor_id=owner.id,
+        request=PlaylistReorderRequest(track_ids=[t2, t1]),
+    )
+    assert detail2.track_count == 2
+    assert [(item.track.id, item.position) for item in detail2.tracks] == [(t2, 0), (t1, 1)]
+    assert await _get_track_positions(db_session, playlist.id) == [
+        (t2, 0),
+        (t1, 1),
+        (t_draft, 2),
+        (t_archived, 3),
+    ]
+
+
+async def test_reorder_empty_and_hidden_only_playlists_are_noops(
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+) -> None:
+    await seed_catalog(db_session, verify_media=False)
+    owner = await _create_user(db_session, "noop-reorder-owner")
+    owner_id = owner.id
+
+    class _NoWriteSpyRepo(PlaylistsRepository):
+        def __init__(self, session: AsyncSession) -> None:
+            super().__init__(session)
+            self.write_calls = 0
+
+        async def shift_playlist_track_positions(
+            self,
+            *,
+            playlist_id: uuid.UUID,
+            offset: int,
+        ) -> int:
+            self.write_calls += 1
+            return await super().shift_playlist_track_positions(
+                playlist_id=playlist_id,
+                offset=offset,
+            )
+
+        async def assign_playlist_track_positions(
+            self,
+            *,
+            playlist_id: uuid.UUID,
+            target_positions: dict[uuid.UUID, int],
+        ) -> int:
+            self.write_calls += 1
+            return await super().assign_playlist_track_positions(
+                playlist_id=playlist_id,
+                target_positions=target_positions,
+            )
+
+        async def touch_playlist_updated_at(self, playlist_id: uuid.UUID) -> None:
+            self.write_calls += 1
+            await super().touch_playlist_updated_at(playlist_id)
+
+    spy_repo = _NoWriteSpyRepo(db_session)
+    service = _build_service(db_session, playlists_repo=spy_repo)
+
+    empty_pl = await service.create_playlist(
+        owner_id=owner_id,
+        request=PlaylistCreateRequest(name="Empty List", visibility="private"),
+    )
+    hidden_only_pl = await service.create_playlist(
+        owner_id=owner_id,
+        request=PlaylistCreateRequest(name="Hidden Only", visibility="private"),
+    )
+    t_archived = _id("track:9-archived")
+    t_draft = _id("track:10-draft")
+    db_session.add_all(
+        [
+            PlaylistTrack(playlist_id=hidden_only_pl.id, track_id=t_archived, position=5),
+            PlaylistTrack(playlist_id=hidden_only_pl.id, track_id=t_draft, position=PG_INT4_MAX),
+        ]
+    )
+    await db_session.flush()
+    frozen_ts = datetime(2025, 1, 14, 0, 0, 0, tzinfo=UTC)
+    for pid in (empty_pl.id, hidden_only_pl.id):
+        row = await _get_playlist_fresh(db_session, pid)
+        row.updated_at = frozen_ts
+    await db_session.commit()
+
+    # Empty playlist [] -> no writes, unchanged updated_at, unlocked.
+    empty_detail = await service.reorder_playlist_tracks(
+        playlist_id=empty_pl.id,
+        actor_id=owner_id,
+        request=PlaylistReorderRequest(track_ids=[]),
+    )
+    assert empty_detail.tracks == []
+    assert empty_detail.track_count == 0
+    assert empty_detail.updated_at == frozen_ts
+    await _assert_playlist_unlocked(db_engine, empty_pl.id)
+
+    # Hidden-only playlist [] -> no writes, hidden positions untouched (even PG_INT4_MAX), unlocked.
+    hidden_detail = await service.reorder_playlist_tracks(
+        playlist_id=hidden_only_pl.id,
+        actor_id=owner_id,
+        request=PlaylistReorderRequest(track_ids=[]),
+    )
+    assert hidden_detail.tracks == []
+    assert hidden_detail.track_count == 0
+    assert hidden_detail.updated_at == frozen_ts
+    await _assert_playlist_unlocked(db_engine, hidden_only_pl.id)
+    assert await _get_track_positions(db_session, hidden_only_pl.id) == [
+        (t_archived, 5),
+        (t_draft, PG_INT4_MAX),
+    ]
+    assert spy_repo.write_calls == 0
+
+    # Submitting a non-empty list on an empty playlist still rejects with 409.
+    with pytest.raises(AppError) as empty_mismatch:
+        await service.reorder_playlist_tracks(
+            playlist_id=empty_pl.id,
+            actor_id=owner_id,
+            request=PlaylistReorderRequest(track_ids=[_id("track:1")]),
+        )
+    assert empty_mismatch.value.status_code == 409
+    assert empty_mismatch.value.code == "playlist_tracks_mismatch"
+    await _assert_playlist_unlocked(db_engine, empty_pl.id)
+
+
+async def test_reorder_safe_max_boundary_and_overflow_rejection(
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+) -> None:
+    await seed_catalog(db_session, verify_media=False)
+    owner = await _create_user(db_session, "boundary-reorder-owner")
+    owner_id = owner.id
+    setup_service = _build_service(db_session)
+
+    playlist = await setup_service.create_playlist(
+        owner_id=owner_id,
+        request=PlaylistCreateRequest(name="Boundary", visibility="private"),
+    )
+    t1, t2 = _id("track:1"), _id("track:2")
+    db_session.add_all(
+        [
+            PlaylistTrack(playlist_id=playlist.id, track_id=t1, position=0),
+            PlaylistTrack(
+                playlist_id=playlist.id,
+                track_id=t2,
+                position=MAX_SAFE_PLAYLIST_POSITION,
+            ),
+        ]
+    )
+    await db_session.commit()
+
+    captured_phase1: list[tuple[uuid.UUID, int]] = []
+    phase_calls: list[str] = []
+
+    class _PhaseSpyRepo(PlaylistsRepository):
+        async def shift_playlist_track_positions(
+            self,
+            *,
+            playlist_id: uuid.UUID,
+            offset: int,
+        ) -> int:
+            phase_calls.append(f"shift:{offset}")
+            return await super().shift_playlist_track_positions(
+                playlist_id=playlist_id,
+                offset=offset,
+            )
+
+        async def assign_playlist_track_positions(
+            self,
+            *,
+            playlist_id: uuid.UUID,
+            target_positions: dict[uuid.UUID, int],
+        ) -> int:
+            phase_calls.append("assign")
+            captured_phase1.extend(await _get_track_positions(self._session, playlist_id))
+            return await super().assign_playlist_track_positions(
+                playlist_id=playlist_id,
+                target_positions=target_positions,
+            )
+
+    spy_repo = _PhaseSpyRepo(db_session)
+    service = _build_service(db_session, playlists_repo=spy_repo)
+
+    # max_pos == 1_073_741_823 succeeds: offset == 1_073_741_824, max temp == PG_INT4_MAX.
+    detail = await service.reorder_playlist_tracks(
+        playlist_id=playlist.id,
+        actor_id=owner_id,
+        request=PlaylistReorderRequest(track_ids=[t2, t1]),
+    )
+    expected_offset = MAX_SAFE_PLAYLIST_POSITION + 1
+    assert phase_calls == [f"shift:{expected_offset}", "assign"]
+    assert captured_phase1 == [
+        (t1, expected_offset),
+        (t2, PG_INT4_MAX),
+    ]
+    assert [(item.track.id, item.position) for item in detail.tracks] == [(t2, 0), (t1, 1)]
+    assert await _get_track_positions(db_session, playlist.id) == [(t2, 0), (t1, 1)]
+
+    # max_pos == 1_073_741_824 and PG_INT4_MAX both reject before any arithmetic/UPDATE.
+    for unsafe_max in (MAX_SAFE_PLAYLIST_POSITION + 1, PG_INT4_MAX):
+        phase_calls.clear()
+        pt = await db_session.scalar(
+            select(PlaylistTrack).where(
+                PlaylistTrack.playlist_id == playlist.id,
+                PlaylistTrack.track_id == t1,
+            )
+        )
+        assert pt is not None
+        pt.position = unsafe_max
+        frozen_ts = datetime(2025, 1, 15, 0, 0, 0, tzinfo=UTC)
+        pl_row = await _get_playlist_fresh(db_session, playlist.id)
+        pl_row.updated_at = frozen_ts
+        await db_session.commit()
+
+        with pytest.raises(AppError) as overflow_err:
+            await service.reorder_playlist_tracks(
+                playlist_id=playlist.id,
+                actor_id=owner_id,
+                request=PlaylistReorderRequest(track_ids=[t1, t2]),
+            )
+        assert overflow_err.value.status_code == 409
+        assert overflow_err.value.code == "playlist_position_space_exhausted"
+        assert overflow_err.value.message == "Playlist position range exhausted"
+        assert phase_calls == []
+        await _assert_playlist_unlocked(db_engine, playlist.id)
+        assert await _get_track_positions(db_session, playlist.id) == [
+            (t2, 0),
+            (t1, unsafe_max),
+        ]
+        assert (await _get_playlist_fresh(db_session, playlist.id)).updated_at == frozen_ts
+
+
+async def test_reorder_mid_transaction_invariants_lock_and_full_rollback(
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+) -> None:
+    await seed_catalog(db_session, verify_media=False)
+    owner = await _create_user(db_session, "rollback-reorder-owner")
+    owner_id = owner.id
+    setup_service = _build_service(db_session)
+
+    playlist = await setup_service.create_playlist(
+        owner_id=owner_id,
+        request=PlaylistCreateRequest(name="Rollback Check", visibility="private"),
+    )
+    t1, t2, t3 = _id("track:1"), _id("track:2"), _id("track:3")
+    db_session.add_all(
+        [
+            PlaylistTrack(playlist_id=playlist.id, track_id=t1, position=0),
+            PlaylistTrack(playlist_id=playlist.id, track_id=t2, position=2),
+            PlaylistTrack(playlist_id=playlist.id, track_id=t3, position=5),
+        ]
+    )
+    await db_session.flush()
+    frozen_ts = datetime(2025, 1, 16, 0, 0, 0, tzinfo=UTC)
+    pl_row = await _get_playlist_fresh(db_session, playlist.id)
+    pl_row.updated_at = frozen_ts
+    await db_session.commit()
+
+    session_factory = async_sessionmaker(
+        bind=db_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+    mid_tx_positions: list[tuple[uuid.UUID, int]] = []
+    external_visible_positions: list[tuple[uuid.UUID, int]] = []
+    lock_sqlstate: str | None = None
+
+    class _FailBetweenPhasesRepo(PlaylistsRepository):
+        async def assign_playlist_track_positions(
+            self,
+            *,
+            playlist_id: uuid.UUID,
+            target_positions: dict[uuid.UUID, int],
+        ) -> int:
+            nonlocal lock_sqlstate
+            mid_tx_positions.extend(await _get_track_positions(self._session, playlist_id))
+            async with session_factory() as verifier_session:
+                external_visible_positions.extend(
+                    await _get_track_positions(verifier_session, playlist_id)
+                )
+                with pytest.raises(OperationalError) as lock_exc:
+                    await verifier_session.scalar(
+                        select(Playlist)
+                        .where(Playlist.id == playlist_id)
+                        .with_for_update(nowait=True)
+                    )
+                lock_sqlstate = getattr(lock_exc.value.orig, "sqlstate", None)
+                await verifier_session.rollback()
+            raise RuntimeError("simulated failure between phase 1 and phase 2")
+
+    failing_service = _build_service(
+        db_session,
+        playlists_repo=_FailBetweenPhasesRepo(db_session),
+    )
+
+    with pytest.raises(RuntimeError, match="simulated failure between phase 1 and phase 2"):
+        await failing_service.reorder_playlist_tracks(
+            playlist_id=playlist.id,
+            actor_id=owner_id,
+            request=PlaylistReorderRequest(track_ids=[t3, t1, t2]),
+        )
+
+    # Phase 1 shifted all rows by offset=6 (strictly > old max 5, >= 0, unique).
+    assert mid_tx_positions == [(t1, 6), (t2, 8), (t3, 11)]
+    # READ COMMITTED independent session did not see temporary offset and hit FOR UPDATE lock.
+    assert external_visible_positions == [(t1, 0), (t2, 2), (t3, 5)]
+    assert lock_sqlstate == "55P03"
+
+    # Full rollback released the lock and restored exact original positions & updated_at.
+    await _assert_playlist_unlocked(db_engine, playlist.id)
+    async with session_factory() as verifier_session:
+        assert await _get_track_positions(verifier_session, playlist.id) == [
+            (t1, 0),
+            (t2, 2),
+            (t3, 5),
+        ]
+        assert (await _get_playlist_fresh(verifier_session, playlist.id)).updated_at == frozen_ts
+
+
+async def test_reorder_concurrent_hard_delete_before_phase1_rolls_back_409(
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+) -> None:
+    await seed_catalog(db_session, verify_media=False)
+    owner = await _create_user(db_session, "hard-del-p1-owner")
+    owner_id = owner.id
+    setup_service = _build_service(db_session)
+
+    playlist = await setup_service.create_playlist(
+        owner_id=owner_id,
+        request=PlaylistCreateRequest(name="Hard Delete P1", visibility="private"),
+    )
+    solo_pl = await setup_service.create_playlist(
+        owner_id=owner_id,
+        request=PlaylistCreateRequest(name="Hard Delete Solo", visibility="private"),
+    )
+    t1, t2, t3 = _id("track:1"), _id("track:2"), _id("track:3")
+    db_session.add_all(
+        [
+            PlaylistTrack(playlist_id=playlist.id, track_id=t1, position=0),
+            PlaylistTrack(playlist_id=playlist.id, track_id=t2, position=4),
+            PlaylistTrack(playlist_id=solo_pl.id, track_id=t3, position=2),
+        ]
+    )
+    await db_session.flush()
+    frozen_ts = datetime(2025, 1, 17, 0, 0, 0, tzinfo=UTC)
+    for pid in (playlist.id, solo_pl.id):
+        row = await _get_playlist_fresh(db_session, pid)
+        row.updated_at = frozen_ts
+    await db_session.commit()
+
+    session_factory = async_sessionmaker(
+        bind=db_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+
+    # Case A: deleting one of multiple tracks between load and Phase 1 triggers rowcount mismatch.
+    class _DeleteBeforeShiftRepo(PlaylistsRepository):
+        async def get_max_track_position(self, playlist_id: uuid.UUID) -> int | None:
+            async with session_factory() as deleter_session:
+                await deleter_session.execute(delete(Track).where(Track.id == t2))
+                await deleter_session.commit()
+            return await super().get_max_track_position(playlist_id)
+
+    race_service = _build_service(db_session, playlists_repo=_DeleteBeforeShiftRepo(db_session))
+    with pytest.raises(AppError) as changed_err:
+        await race_service.reorder_playlist_tracks(
+            playlist_id=playlist.id,
+            actor_id=owner_id,
+            request=PlaylistReorderRequest(track_ids=[t2, t1]),
+        )
+    assert changed_err.value.status_code == 409
+    assert changed_err.value.code == "playlist_tracks_changed"
+    assert changed_err.value.message == "Playlist membership changed while reordering; please retry"
+    await _assert_playlist_unlocked(db_engine, playlist.id)
+    assert await _get_track_positions(db_session, playlist.id) == [(t1, 0)]
+    assert (await _get_playlist_fresh(db_session, playlist.id)).updated_at == frozen_ts
+
+    # Case B: deleting the only track before MAX(position) returns None -> 409 rollback.
+    class _DeleteSoloBeforeMaxRepo(PlaylistsRepository):
+        async def get_max_track_position(self, playlist_id: uuid.UUID) -> int | None:
+            async with session_factory() as deleter_session:
+                await deleter_session.execute(delete(Track).where(Track.id == t3))
+                await deleter_session.commit()
+            return await super().get_max_track_position(playlist_id)
+
+    solo_race_service = _build_service(
+        db_session,
+        playlists_repo=_DeleteSoloBeforeMaxRepo(db_session),
+    )
+    with pytest.raises(AppError) as solo_err:
+        await solo_race_service.reorder_playlist_tracks(
+            playlist_id=solo_pl.id,
+            actor_id=owner_id,
+            request=PlaylistReorderRequest(track_ids=[t3]),
+        )
+    assert solo_err.value.status_code == 409
+    assert solo_err.value.code == "playlist_tracks_changed"
+    await _assert_playlist_unlocked(db_engine, solo_pl.id)
+    assert await _get_track_positions(db_session, solo_pl.id) == []
+    assert (await _get_playlist_fresh(db_session, solo_pl.id)).updated_at == frozen_ts
+
+
+async def test_reorder_phase2_rowcount_mismatch_rolls_back_all_positions_409(
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+) -> None:
+    await seed_catalog(db_session, verify_media=False)
+    owner = await _create_user(db_session, "p2-mismatch-owner")
+    owner_id = owner.id
+    setup_service = _build_service(db_session)
+
+    playlist = await setup_service.create_playlist(
+        owner_id=owner_id,
+        request=PlaylistCreateRequest(name="Phase 2 Mismatch", visibility="private"),
+    )
+    t1, t2, t3 = _id("track:1"), _id("track:2"), _id("track:3")
+    db_session.add_all(
+        [
+            PlaylistTrack(playlist_id=playlist.id, track_id=t1, position=0),
+            PlaylistTrack(playlist_id=playlist.id, track_id=t2, position=2),
+            PlaylistTrack(playlist_id=playlist.id, track_id=t3, position=5),
+        ]
+    )
+    await db_session.flush()
+    frozen_ts = datetime(2025, 1, 18, 0, 0, 0, tzinfo=UTC)
+    pl_row = await _get_playlist_fresh(db_session, playlist.id)
+    pl_row.updated_at = frozen_ts
+    await db_session.commit()
+
+    phase1_seen: list[tuple[uuid.UUID, int]] = []
+
+    class _DropOneRowInPhase2Repo(PlaylistsRepository):
+        async def assign_playlist_track_positions(
+            self,
+            *,
+            playlist_id: uuid.UUID,
+            target_positions: dict[uuid.UUID, int],
+        ) -> int:
+            # Verify Phase 1 shifted all 3 rows, then delete 1 row inside the same tx so
+            # PostgreSQL's real Phase 2 CASE UPDATE returns rowcount=2 < len(target_positions)=3.
+            phase1_seen.extend(await _get_track_positions(self._session, playlist_id))
+            await self._session.execute(
+                delete(PlaylistTrack).where(
+                    PlaylistTrack.playlist_id == playlist_id,
+                    PlaylistTrack.track_id == t2,
+                )
+            )
+            return await super().assign_playlist_track_positions(
+                playlist_id=playlist_id,
+                target_positions=target_positions,
+            )
+
+    service = _build_service(db_session, playlists_repo=_DropOneRowInPhase2Repo(db_session))
+    with pytest.raises(AppError) as changed_err:
+        await service.reorder_playlist_tracks(
+            playlist_id=playlist.id,
+            actor_id=owner_id,
+            request=PlaylistReorderRequest(track_ids=[t3, t2, t1]),
+        )
+    assert changed_err.value.status_code == 409
+    assert changed_err.value.code == "playlist_tracks_changed"
+    assert changed_err.value.message == "Playlist membership changed while reordering; please retry"
+    assert phase1_seen == [(t1, 6), (t2, 8), (t3, 11)]
+
+    await _assert_playlist_unlocked(db_engine, playlist.id)
+    session_factory = async_sessionmaker(
+        bind=db_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+    async with session_factory() as verifier_session:
+        assert await _get_track_positions(verifier_session, playlist.id) == [
+            (t1, 0),
+            (t2, 2),
+            (t3, 5),
+        ]
+        assert (await _get_playlist_fresh(verifier_session, playlist.id)).updated_at == frozen_ts
+
+
+async def test_reorder_autobegun_session_and_lock_acquisition_lifecycle(
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+) -> None:
+    await seed_catalog(db_session, verify_media=False)
+    owner = await _create_user(db_session, "autobegin-reorder")
+    owner_id = owner.id
+    raw_token = generate_session_token()
+    now = datetime.now(UTC)
+    db_session.add(
+        Session(
+            user_id=owner_id,
+            token_hash=hash_session_token(raw_token),
+            created_at=now,
+            expires_at=now + timedelta(hours=24),
+            last_seen_at=now,
+            revoked_at=None,
+        )
+    )
+    playlist = Playlist(owner_id=owner_id, name="Autobegin Order", visibility="private")
+    db_session.add(playlist)
+    await db_session.flush()
+    t1, t2 = _id("track:1"), _id("track:2")
+    db_session.add_all(
+        [
+            PlaylistTrack(playlist_id=playlist.id, track_id=t1, position=0),
+            PlaylistTrack(playlist_id=playlist.id, track_id=t2, position=1),
+        ]
+    )
+    await db_session.commit()
+
+    auth_service = AuthService(
+        repo=AuthRepository(db_session),
+        db_session=db_session,
+        password_service=Argon2PasswordService(
+            time_cost=2,
+            memory_cost=19456,
+            parallelism=1,
+            max_concurrency=2,
+            acquire_timeout_seconds=2.0,
+            execution_timeout_seconds=5.0,
+        ),
+        settings=Settings(app_env="test"),
+    )
+    resolved = await auth_service.resolve_session(raw_token)
+    assert resolved is not None
+    assert db_session.in_transaction() is True
+    playlist_id = playlist.id
+    actor_id = resolved.user.id
+
+    # Deterministic Event-based pause verifies row lock is held during reorder and released after.
+    locked_event = asyncio.Event()
+    release_event = asyncio.Event()
+    call_order: list[str] = []
+
+    class _PausingRepo(PlaylistsRepository):
+        async def lock_playlist(self, target_playlist_id: uuid.UUID) -> Playlist | None:
+            call_order.append("lock_playlist")
+            return await super().lock_playlist(target_playlist_id)
+
+        async def list_playlist_tracks_for_reorder(
+            self,
+            target_playlist_id: uuid.UUID,
+        ) -> list[tuple[uuid.UUID, int, str]]:
+            call_order.append("list_playlist_tracks_for_reorder")
+            locked_event.set()
+            await release_event.wait()
+            return await super().list_playlist_tracks_for_reorder(target_playlist_id)
+
+    service = _build_service(db_session, playlists_repo=_PausingRepo(db_session))
+    reorder_task = asyncio.create_task(
+        service.reorder_playlist_tracks(
+            playlist_id=playlist_id,
+            actor_id=actor_id,
+            request=PlaylistReorderRequest(track_ids=[t2, t1]),
+        )
+    )
+    await locked_event.wait()
+
+    session_factory = async_sessionmaker(
+        bind=db_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+    async with session_factory() as probe_session:
+        with pytest.raises(OperationalError) as lock_exc:
+            await probe_session.scalar(
+                select(Playlist).where(Playlist.id == playlist_id).with_for_update(nowait=True)
+            )
+        assert getattr(lock_exc.value.orig, "sqlstate", None) == "55P03"
+        await probe_session.rollback()
+
+    release_event.set()
+    detail = await reorder_task
+    assert call_order == ["lock_playlist", "list_playlist_tracks_for_reorder"]
+    assert [(item.track.id, item.position) for item in detail.tracks] == [(t2, 0), (t1, 1)]
+    await _assert_playlist_unlocked(db_engine, playlist_id)
+
+    # Mismatch on an autobegun session also rolls back cleanly and releases lock.
+    assert await auth_service.resolve_session(raw_token) is not None
+    assert db_session.in_transaction() is True
+    with pytest.raises(AppError) as err:
+        await service.reorder_playlist_tracks(
+            playlist_id=playlist_id,
+            actor_id=actor_id,
+            request=PlaylistReorderRequest(track_ids=[t1]),
+        )
+    assert err.value.status_code == 409
+    assert err.value.code == "playlist_tracks_mismatch"
+    await _assert_playlist_unlocked(db_engine, playlist_id)
+
+
+async def _wait_for_lock_block(
+    observer_session: AsyncSession,
+    *,
+    blocker_pid: int,
+    waiter_pid: int,
+    waiter_task: asyncio.Task[object],
+) -> None:
+    """Poll pg_stat_activity without sleeping until blocker_pid blocks waiter_pid on a lock."""
+    stmt = text(
+        """
+        SELECT 1
+        FROM pg_stat_activity
+        WHERE pid = :waiter_pid
+          AND wait_event_type = 'Lock'
+          AND :blocker_pid = ANY(pg_blocking_pids(:waiter_pid))
+        """
+    )
+    deadline = asyncio.get_running_loop().time() + 5.0
+    while asyncio.get_running_loop().time() < deadline:
+        if waiter_task.done():
+            waiter_task.result()
+            raise AssertionError(
+                f"Waiter backend pid {waiter_pid} completed before blocking on pid {blocker_pid}"
+            )
+        blocked = await observer_session.scalar(
+            stmt,
+            {"waiter_pid": waiter_pid, "blocker_pid": blocker_pid},
+        )
+        if blocked == 1:
+            return
+    raise AssertionError(
+        f"Timed out waiting for PostgreSQL backend pid {waiter_pid} "
+        f"to block on lock held by pid {blocker_pid}"
+    )
+
+
+class _SpyWritePlaylistsRepo(PlaylistsRepository):
+    """Test repository that optionally pauses after lock_playlist and counts write calls."""
+
+    def __init__(
+        self,
+        session: AsyncSession,
+        *,
+        locked_event: asyncio.Event | None = None,
+        release_event: asyncio.Event | None = None,
+    ) -> None:
+        super().__init__(session)
+        self._locked_event = locked_event
+        self._release_event = release_event
+        self.shift_calls = 0
+        self.assign_calls = 0
+        self.touch_calls = 0
+
+    async def lock_playlist(self, playlist_id: uuid.UUID) -> Playlist | None:
+        locked = await super().lock_playlist(playlist_id)
+        if self._locked_event is not None and self._release_event is not None:
+            self._locked_event.set()
+            await asyncio.wait_for(self._release_event.wait(), timeout=5.0)
+        return locked
+
+    async def shift_playlist_track_positions(
+        self,
+        *,
+        playlist_id: uuid.UUID,
+        offset: int,
+    ) -> int:
+        self.shift_calls += 1
+        return await super().shift_playlist_track_positions(
+            playlist_id=playlist_id,
+            offset=offset,
+        )
+
+    async def assign_playlist_track_positions(
+        self,
+        *,
+        playlist_id: uuid.UUID,
+        target_positions: dict[uuid.UUID, int],
+    ) -> int:
+        self.assign_calls += 1
+        return await super().assign_playlist_track_positions(
+            playlist_id=playlist_id,
+            target_positions=target_positions,
+        )
+
+    async def touch_playlist_updated_at(self, playlist_id: uuid.UUID) -> None:
+        self.touch_calls += 1
+        await super().touch_playlist_updated_at(playlist_id)
+
+
+async def _run_serialized_lock_interleaving[T1, T2](
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    worker1_action: Callable[[PlaylistsService], Awaitable[T1]],
+    worker2_action: Callable[[PlaylistsService], Awaitable[T2]],
+) -> tuple[T1, T2 | None, AppError | None, _SpyWritePlaylistsRepo]:
+    """Run two distinct-session workers, proving PostgreSQL blocks worker 2 on worker 1's lock."""
+    w1_locked = asyncio.Event()
+    w1_release = asyncio.Event()
+    w1_pid_holder: list[int] = []
+    w2_pid_ready = asyncio.Event()
+    w2_pid_holder: list[int] = []
+    w2_repo_holder: list[_SpyWritePlaylistsRepo] = []
+
+    async def _worker1() -> T1:
+        async with session_factory() as w1_session:
+            pid = int((await w1_session.execute(text("SELECT pg_backend_pid()"))).scalar_one())
+            w1_pid_holder.append(pid)
+            w1_repo = _SpyWritePlaylistsRepo(
+                w1_session,
+                locked_event=w1_locked,
+                release_event=w1_release,
+            )
+            w1_service = _build_service(w1_session, playlists_repo=w1_repo)
+            return await worker1_action(w1_service)
+
+    async def _worker2() -> tuple[T2 | None, AppError | None]:
+        async with session_factory() as w2_session:
+            pid = int((await w2_session.execute(text("SELECT pg_backend_pid()"))).scalar_one())
+            w2_pid_holder.append(pid)
+            w2_repo = _SpyWritePlaylistsRepo(w2_session)
+            w2_repo_holder.append(w2_repo)
+            w2_service = _build_service(w2_session, playlists_repo=w2_repo)
+            w2_pid_ready.set()
+            try:
+                return await worker2_action(w2_service), None
+            except AppError as exc:
+                return None, exc
+
+    w1_task: asyncio.Task[T1] | None = None
+    w2_task: asyncio.Task[tuple[T2 | None, AppError | None]] | None = None
+    try:
+        w1_task = asyncio.create_task(_worker1())
+        await asyncio.wait_for(w1_locked.wait(), timeout=5.0)
+
+        w2_task = asyncio.create_task(_worker2())
+        await asyncio.wait_for(w2_pid_ready.wait(), timeout=5.0)
+
+        w1_pid = w1_pid_holder[0]
+        w2_pid = w2_pid_holder[0]
+        assert w1_pid != w2_pid
+
+        async with session_factory() as observer_session:
+            try:
+                await _wait_for_lock_block(
+                    observer_session,
+                    blocker_pid=w1_pid,
+                    waiter_pid=w2_pid,
+                    waiter_task=w2_task,
+                )
+            finally:
+                await observer_session.rollback()
+
+        assert not w2_task.done()
+        w1_release.set()
+
+        w1_result = await asyncio.wait_for(w1_task, timeout=5.0)
+        w2_value, w2_err = await asyncio.wait_for(w2_task, timeout=5.0)
+        return w1_result, w2_value, w2_err, w2_repo_holder[0]
+    finally:
+        w1_release.set()
+        pending = [task for task in (w1_task, w2_task) if task is not None and not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.wait_for(
+                asyncio.gather(*pending, return_exceptions=True),
+                timeout=5.0,
+            )
+
+
+async def test_reorder_concurrent_sessions_serialize_without_deadlock(
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+) -> None:
+    await seed_catalog(db_session, verify_media=False)
+    owner = await _create_user(db_session, "concurrent-reorder-owner")
+    owner_id = owner.id
+    t1, t2, t3, t4 = _id("track:1"), _id("track:2"), _id("track:3"), _id("track:4")
+    session_factory = async_sessionmaker(
+        bind=db_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+    earlier = datetime(2025, 1, 19, 0, 0, 0, tzinfo=UTC)
+
+    async def _seed_playlist(name: str, tracks: list[uuid.UUID]) -> uuid.UUID:
+        pl = Playlist(
+            owner_id=owner_id,
+            name=name,
+            visibility="private",
+            created_at=earlier,
+            updated_at=earlier,
+        )
+        db_session.add(pl)
+        await db_session.flush()
+        db_session.add_all(
+            [
+                PlaylistTrack(playlist_id=pl.id, track_id=tid, position=idx, added_by=owner_id)
+                for idx, tid in enumerate(tracks)
+            ]
+        )
+        await db_session.commit()
+        return pl.id
+
+    # 1. reorder (w1) blocks reorder (w2): last committed reorder wins with dense positions.
+    pl_reorder_reorder = await _seed_playlist("Reorder Then Reorder", [t1, t2, t3])
+    w1_rr, w2_rr, w2_rr_err, _ = await _run_serialized_lock_interleaving(
+        session_factory,
+        worker1_action=lambda svc: svc.reorder_playlist_tracks(
+            playlist_id=pl_reorder_reorder,
+            actor_id=owner_id,
+            request=PlaylistReorderRequest(track_ids=[t3, t2, t1]),
+        ),
+        worker2_action=lambda svc: svc.reorder_playlist_tracks(
+            playlist_id=pl_reorder_reorder,
+            actor_id=owner_id,
+            request=PlaylistReorderRequest(track_ids=[t2, t3, t1]),
+        ),
+    )
+    assert w2_rr_err is None
+    assert w2_rr is not None
+    assert [(item.track.id, item.position) for item in w1_rr.tracks] == [
+        (t3, 0),
+        (t2, 1),
+        (t1, 2),
+    ]
+    assert [(item.track.id, item.position) for item in w2_rr.tracks] == [
+        (t2, 0),
+        (t3, 1),
+        (t1, 2),
+    ]
+    assert w1_rr.updated_at > earlier
+    assert w2_rr.updated_at >= w1_rr.updated_at
+    async with session_factory() as verifier:
+        assert await _get_track_positions(verifier, pl_reorder_reorder) == [
+            (t2, 0),
+            (t3, 1),
+            (t1, 2),
+        ]
+        assert (await _get_playlist_fresh(verifier, pl_reorder_reorder)).updated_at == (
+            w2_rr.updated_at
+        )
+    await _assert_playlist_unlocked(db_engine, pl_reorder_reorder)
+
+    # 2. reorder (w1) blocks add_track (w2): reordered tracks keep 0..2 and t4 appends at 3.
+    pl_reorder_add = await _seed_playlist("Reorder Then Add", [t1, t2, t3])
+    w1_ra, w2_ra, w2_ra_err, _ = await _run_serialized_lock_interleaving(
+        session_factory,
+        worker1_action=lambda svc: svc.reorder_playlist_tracks(
+            playlist_id=pl_reorder_add,
+            actor_id=owner_id,
+            request=PlaylistReorderRequest(track_ids=[t3, t1, t2]),
+        ),
+        worker2_action=lambda svc: svc.add_track_to_playlist(
+            playlist_id=pl_reorder_add,
+            actor_id=owner_id,
+            track_id=t4,
+        ),
+    )
+    assert w2_ra_err is None
+    assert w2_ra is not None
+    assert [(item.track.id, item.position) for item in w1_ra.tracks] == [
+        (t3, 0),
+        (t1, 1),
+        (t2, 2),
+    ]
+    assert w2_ra.track.id == t4
+    assert w2_ra.position == 3
+    assert w1_ra.updated_at > earlier
+    async with session_factory() as verifier:
+        assert await _get_track_positions(verifier, pl_reorder_add) == [
+            (t3, 0),
+            (t1, 1),
+            (t2, 2),
+            (t4, 3),
+        ]
+        assert (await _get_playlist_fresh(verifier, pl_reorder_add)).updated_at >= w1_ra.updated_at
+    await _assert_playlist_unlocked(db_engine, pl_reorder_add)
+
+    # 3. add_track (w1) blocks stale reorder (w2): waiting reorder raises 409 mismatch.
+    pl_add_reorder = await _seed_playlist("Add Then Stale Reorder", [t1, t2, t3])
+    w1_ar, w2_ar, w2_ar_err, w2_ar_spy = await _run_serialized_lock_interleaving(
+        session_factory,
+        worker1_action=lambda svc: svc.add_track_to_playlist(
+            playlist_id=pl_add_reorder,
+            actor_id=owner_id,
+            track_id=t4,
+        ),
+        worker2_action=lambda svc: svc.reorder_playlist_tracks(
+            playlist_id=pl_add_reorder,
+            actor_id=owner_id,
+            request=PlaylistReorderRequest(track_ids=[t3, t1, t2]),
+        ),
+    )
+    assert w1_ar.track.id == t4
+    assert w1_ar.position == 3
+    assert w2_ar is None
+    assert w2_ar_err is not None
+    assert w2_ar_err.status_code == 409
+    assert w2_ar_err.code == "playlist_tracks_mismatch"
+    assert w2_ar_err.message == "Submitted track_ids do not match current playlist tracks"
+    assert w2_ar_spy.shift_calls == 0
+    assert w2_ar_spy.assign_calls == 0
+    assert w2_ar_spy.touch_calls == 0
+    async with session_factory() as verifier:
+        assert await _get_track_positions(verifier, pl_add_reorder) == [
+            (t1, 0),
+            (t2, 1),
+            (t3, 2),
+            (t4, 3),
+        ]
+        assert (await _get_playlist_fresh(verifier, pl_add_reorder)).updated_at > earlier
+    await _assert_playlist_unlocked(db_engine, pl_add_reorder)
+
+    # 4. reorder (w1) blocks remove_track (w2): removing trailing t2 leaves exact dense 0..2.
+    pl_reorder_rem = await _seed_playlist("Reorder Then Remove", [t1, t2, t3, t4])
+    w1_rd, _, w2_rd_err, _ = await _run_serialized_lock_interleaving(
+        session_factory,
+        worker1_action=lambda svc: svc.reorder_playlist_tracks(
+            playlist_id=pl_reorder_rem,
+            actor_id=owner_id,
+            request=PlaylistReorderRequest(track_ids=[t4, t1, t3, t2]),
+        ),
+        worker2_action=lambda svc: svc.remove_track_from_playlist(
+            playlist_id=pl_reorder_rem,
+            actor_id=owner_id,
+            track_id=t2,
+        ),
+    )
+    assert w2_rd_err is None
+    assert [(item.track.id, item.position) for item in w1_rd.tracks] == [
+        (t4, 0),
+        (t1, 1),
+        (t3, 2),
+        (t2, 3),
+    ]
+    assert w1_rd.updated_at > earlier
+    async with session_factory() as verifier:
+        assert await _get_track_positions(verifier, pl_reorder_rem) == [
+            (t4, 0),
+            (t1, 1),
+            (t3, 2),
+        ]
+        assert (await _get_playlist_fresh(verifier, pl_reorder_rem)).updated_at >= w1_rd.updated_at
+    await _assert_playlist_unlocked(db_engine, pl_reorder_rem)
+
+    # 5. remove_track (w1) blocks stale reorder (w2): waiting reorder raises 409 mismatch.
+    pl_rem_reorder = await _seed_playlist("Remove Then Stale Reorder", [t1, t2, t3, t4])
+    _, w2_dr, w2_dr_err, w2_dr_spy = await _run_serialized_lock_interleaving(
+        session_factory,
+        worker1_action=lambda svc: svc.remove_track_from_playlist(
+            playlist_id=pl_rem_reorder,
+            actor_id=owner_id,
+            track_id=t2,
+        ),
+        worker2_action=lambda svc: svc.reorder_playlist_tracks(
+            playlist_id=pl_rem_reorder,
+            actor_id=owner_id,
+            request=PlaylistReorderRequest(track_ids=[t4, t3, t2, t1]),
+        ),
+    )
+    assert w2_dr is None
+    assert w2_dr_err is not None
+    assert w2_dr_err.status_code == 409
+    assert w2_dr_err.code == "playlist_tracks_mismatch"
+    assert w2_dr_err.message == "Submitted track_ids do not match current playlist tracks"
+    assert w2_dr_spy.shift_calls == 0
+    assert w2_dr_spy.assign_calls == 0
+    assert w2_dr_spy.touch_calls == 0
+    async with session_factory() as verifier:
+        assert await _get_track_positions(verifier, pl_rem_reorder) == [
+            (t1, 0),
+            (t3, 2),
+            (t4, 3),
+        ]
+        assert (await _get_playlist_fresh(verifier, pl_rem_reorder)).updated_at > earlier
+    await _assert_playlist_unlocked(db_engine, pl_rem_reorder)
