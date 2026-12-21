@@ -1,4 +1,5 @@
 import asyncio
+import json
 import tracemalloc
 from types import SimpleNamespace
 
@@ -6,6 +7,7 @@ from starlette.datastructures import Headers
 
 from app.core.rate_limit import (
     SlidingWindowRateLimiter,
+    build_rate_limit_busy_response,
     compute_account_rate_limit_key,
     compute_limiter_bucket_budgets,
     normalize_rate_limit_ip,
@@ -231,7 +233,25 @@ async def test_sliding_window_max_buckets_preserves_active_buckets_and_recovers(
 
 async def test_aggregate_bucket_budget_and_memory_footprint() -> None:
     budgets = compute_limiter_bucket_budgets(20_000)
+    assert set(budgets.keys()) == {
+        "login_ip",
+        "login_acct",
+        "register_ip",
+        "logout_ip",
+        "csrf_ip",
+        "playback_ip",
+        "playback_events",
+    }
     assert sum(budgets.values()) == 20_000
+    assert budgets == {
+        "login_ip": 3600,
+        "login_acct": 5600,
+        "register_ip": 2800,
+        "logout_ip": 1000,
+        "csrf_ip": 2800,
+        "playback_ip": 2600,
+        "playback_events": 1600,
+    }
 
     limiter = SlidingWindowRateLimiter(max_requests=10, window_seconds=60, max_buckets=1000)
     tracemalloc.start()
@@ -245,3 +265,29 @@ async def test_aggregate_bucket_budget_and_memory_footprint() -> None:
     # Verify per-bucket memory stays bounded so 20,000 aggregate buckets stay << 100 MiB headroom
     projected_20k_mib = (current_bytes * 20) / (1024 * 1024)
     assert projected_20k_mib < 50.0
+
+
+def test_build_rate_limit_busy_response_default_and_custom() -> None:
+    default_resp = build_rate_limit_busy_response(12)
+    assert default_resp.status_code == 503
+    assert default_resp.headers["Retry-After"] == "12"
+    default_body = json.loads(default_resp.body)
+    assert default_body["error"]["code"] == "auth_service_busy"
+    assert (
+        default_body["error"]["message"]
+        == "Authentication service is temporarily busy. Please try again later."
+    )
+
+    custom_resp = build_rate_limit_busy_response(
+        0,
+        code="playback_service_busy",
+        message="Playback service is temporarily busy. Please try again later.",
+    )
+    assert custom_resp.status_code == 503
+    assert custom_resp.headers["Retry-After"] == "1"
+    custom_body = json.loads(custom_resp.body)
+    assert custom_body["error"]["code"] == "playback_service_busy"
+    assert (
+        custom_body["error"]["message"]
+        == "Playback service is temporarily busy. Please try again later."
+    )

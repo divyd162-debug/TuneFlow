@@ -8,6 +8,7 @@ from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.rate_limit import compute_limiter_bucket_budgets
 from app.core.security import Argon2PasswordService
 from app.models.session import Session
 from app.models.user import User
@@ -334,7 +335,7 @@ async def test_rate_limiter_capacity_and_storage_failure_fail_closed_with_503(
         from app.main import create_app
 
         cap_app = create_app()
-        # budgets["csrf_ip"] for total=60 is int(60 * 0.15) = 9
+        csrf_budget = compute_limiter_bucket_budgets(60)["csrf_ip"]
         transport = httpx.ASGITransport(app=cap_app, client=("127.0.0.1", 54321))
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
             # Abuse 203.0.113.1 to trigger active 429
@@ -344,12 +345,12 @@ async def test_rate_limiter_capacity_and_storage_failure_fail_closed_with_503(
             assert (
                 await c.get("/api/v1/auth/csrf", headers={"X-Forwarded-For": "203.0.113.1"})
             ).status_code == 200
-            for i in range(2, 10):
+            for i in range(2, csrf_budget + 1):
                 assert (
                     await c.get("/api/v1/auth/csrf", headers={"X-Forwarded-For": f"203.0.113.{i}"})
                 ).status_code == 200
 
-            # 10th unseen IP fails closed with 503
+            # Next unseen IP beyond csrf_budget fails closed with 503
             busy_resp = await c.get(
                 "/api/v1/auth/csrf", headers={"X-Forwarded-For": "203.0.113.200"}
             )

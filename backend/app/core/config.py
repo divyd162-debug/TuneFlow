@@ -73,6 +73,10 @@ class Settings(BaseSettings):
     max_playlists_per_user: int = 100
     max_playlist_tracks: int = 500
 
+    playback_events_rate_limit: int = 30
+    playback_events_window_seconds: int = 60
+    play_events_retention_days: int = 90
+
     @field_validator("trusted_proxy_ips", mode="before")
     @classmethod
     def parse_trusted_proxies(cls, value: str | list[str]) -> list[str]:
@@ -252,6 +256,17 @@ class Settings(BaseSettings):
             raise ValueError("MAX_PLAYLISTS_PER_USER must be >= 1")
         if self.max_playlist_tracks < 1:
             raise ValueError("MAX_PLAYLIST_TRACKS must be >= 1")
+        return self
+
+    @model_validator(mode="after")
+    def validate_playback_events_settings(self) -> "Settings":
+        """Validate positive playback-event rate-limit and retention settings."""
+        if self.playback_events_rate_limit < 1:
+            raise ValueError("PLAYBACK_EVENTS_RATE_LIMIT must be >= 1")
+        if self.playback_events_window_seconds < 1:
+            raise ValueError("PLAYBACK_EVENTS_WINDOW_SECONDS must be >= 1")
+        if self.play_events_retention_days < 1:
+            raise ValueError("PLAY_EVENTS_RETENTION_DAYS must be >= 1")
         return self
 
 

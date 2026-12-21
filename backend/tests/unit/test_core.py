@@ -54,6 +54,41 @@ def test_settings_playlist_limits_reject_zero_and_negative(
         Settings(**kwargs)
 
 
+def test_settings_playback_events_defaults_and_positive_values() -> None:
+    defaults = Settings()
+    assert defaults.playback_events_rate_limit == 30
+    assert defaults.playback_events_window_seconds == 60
+    assert defaults.play_events_retention_days == 90
+
+    custom = Settings(
+        playback_events_rate_limit=1,
+        playback_events_window_seconds=1,
+        play_events_retention_days=1,
+    )
+    assert custom.playback_events_rate_limit == 1
+    assert custom.playback_events_window_seconds == 1
+    assert custom.play_events_retention_days == 1
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_msg"),
+    [
+        ({"playback_events_rate_limit": 0}, "PLAYBACK_EVENTS_RATE_LIMIT must be >= 1"),
+        ({"playback_events_rate_limit": -5}, "PLAYBACK_EVENTS_RATE_LIMIT must be >= 1"),
+        ({"playback_events_window_seconds": 0}, "PLAYBACK_EVENTS_WINDOW_SECONDS must be >= 1"),
+        ({"playback_events_window_seconds": -10}, "PLAYBACK_EVENTS_WINDOW_SECONDS must be >= 1"),
+        ({"play_events_retention_days": 0}, "PLAY_EVENTS_RETENTION_DAYS must be >= 1"),
+        ({"play_events_retention_days": -30}, "PLAY_EVENTS_RETENTION_DAYS must be >= 1"),
+    ],
+)
+def test_settings_playback_events_reject_zero_and_negative(
+    kwargs: dict[str, int],
+    expected_msg: str,
+) -> None:
+    with pytest.raises(ValidationError, match=expected_msg):
+        Settings(**kwargs)
+
+
 def test_redact_sensitive_text_masks_secrets_and_signatures() -> None:
     raw = "url=https://r2.example.com/song.mp3?X-Amz-Signature=deadbeef123&sig=feedface&cookie=abc"
     redacted = redact_sensitive_text(raw)

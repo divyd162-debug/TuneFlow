@@ -48,12 +48,17 @@ def build_rate_limit_response(retry_after_seconds: int) -> JSONResponse:
     return response
 
 
-def build_rate_limit_busy_response(retry_after_seconds: int) -> JSONResponse:
+def build_rate_limit_busy_response(
+    retry_after_seconds: int,
+    *,
+    code: str = "auth_service_busy",
+    message: str = "Authentication service is temporarily busy. Please try again later.",
+) -> JSONResponse:
     """Build a 503 Service Unavailable response when rate-limiter capacity is exhausted."""
     response = build_error_response(
         status.HTTP_503_SERVICE_UNAVAILABLE,
-        "auth_service_busy",
-        "Authentication service is temporarily busy. Please try again later.",
+        code,
+        message,
     )
     response.headers["Retry-After"] = str(max(1, retry_after_seconds))
     return response
@@ -98,12 +103,13 @@ def compute_account_rate_limit_key(
 def compute_limiter_bucket_budgets(total_buckets: int) -> dict[str, int]:
     """Partition aggregate worker bucket capacity cleanly across all limiters."""
     weights = {
-        "login_ip": 0.20,
-        "login_acct": 0.30,
-        "register_ip": 0.15,
+        "login_ip": 0.18,
+        "login_acct": 0.28,
+        "register_ip": 0.14,
         "logout_ip": 0.05,
-        "csrf_ip": 0.15,
-        "playback_ip": 0.15,
+        "csrf_ip": 0.14,
+        "playback_ip": 0.13,
+        "playback_events": 0.08,
     }
     budgets = {name: max(1, int(total_buckets * weight)) for name, weight in weights.items()}
     remainder = total_buckets - sum(budgets.values())
