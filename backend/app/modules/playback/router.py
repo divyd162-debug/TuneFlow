@@ -1,8 +1,11 @@
 import json
+import logging
+import time
 import uuid
-from typing import Annotated
+from typing import Annotated, NoReturn
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Request, Response, status
+from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -17,13 +20,52 @@ from app.core.rate_limit import (
     resolve_client_ip,
 )
 from app.core.security import validate_origin_and_referer
+from app.models.user import User
+from app.modules.auth.dependencies import (
+    get_current_user,
+    require_csrf,
+    require_origin_and_referer,
+)
 from app.modules.catalog.repository import CatalogRepository
 from app.modules.media.interface import MediaStorage
 from app.modules.media.local import LocalStorage
-from app.modules.playback.schemas import PlaybackUrlResponse
+from app.modules.playback.repository import PlaybackRepository
+from app.modules.playback.schemas import (
+    PlaybackUrlResponse,
+    PlayEventCreateRequest,
+    PlayEventRecordResponse,
+)
 from app.modules.playback.service import PlaybackService
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["playback"])
+
+_PLAYBACK_BUSY_CODE = "playback_service_busy"
+_PLAYBACK_BUSY_MESSAGE = "Playback service is temporarily busy. Please try again later."
+
+
+def _raise_app_error_from_response(
+    error_response: JSONResponse,
+    *,
+    cause: Exception | None = None,
+) -> NoReturn:
+    """Convert a core error JSONResponse into an AppError for dependency short-circuiting."""
+    payload = json.loads(bytes(error_response.body))
+    error = payload["error"]
+    headers = (
+        {"Retry-After": error_response.headers["Retry-After"]}
+        if "Retry-After" in error_response.headers
+        else None
+    )
+    app_error = AppError(
+        error_response.status_code,
+        str(error["code"]),
+        str(error["message"]),
+        headers=headers,
+    )
+    if cause is not None:
+        raise app_error from cause
+    raise app_error
 
 
 async def _validate_json_request_body(request: Request) -> None:
@@ -107,3 +149,116 @@ async def create_playback_url(
         return build_rate_limit_response(decision.retry_after_seconds)
 
     return await service.create_playback_url(track_id)
+
+
+def get_playback_events_rate_limiter(request: Request) -> SlidingWindowRateLimiter:
+    """Return the per-app-instance per-user sliding-window limiter for play events."""
+    limiter: SlidingWindowRateLimiter | None = getattr(
+        request.app.state, "playback_events_rate_limiter", None
+    )
+    if limiter is None:
+        settings = get_settings()
+        clock = getattr(request.app.state, "rate_limit_clock", time.monotonic)
+        budgets = compute_limiter_bucket_budgets(settings.rate_limit_max_total_buckets)
+        limiter = SlidingWindowRateLimiter(
+            max_requests=settings.playback_events_rate_limit,
+            window_seconds=settings.playback_events_window_seconds,
+            clock=clock,
+            max_buckets=budgets["playback_events"],
+        )
+        request.app.state.playback_events_rate_limiter = limiter
+    return limiter
+
+
+async def require_playback_events_user_rate_limit(
+    current_user: Annotated[User, Depends(get_current_user)],
+    limiter: Annotated[SlidingWindowRateLimiter, Depends(get_playback_events_rate_limiter)],
+) -> None:
+    """Enforce strictly per-user sliding-window limits for authenticated play events."""
+    bucket_key = f"playback_events:user:{current_user.id}"
+    try:
+        decision = await limiter.check(bucket_key)
+    except Exception as exc:
+        logger.warning(
+            "Rate limiter failure on scope=playback_events: %s",
+            type(exc).__name__,
+        )
+        _raise_app_error_from_response(
+            build_rate_limit_busy_response(
+                5,
+                code=_PLAYBACK_BUSY_CODE,
+                message=_PLAYBACK_BUSY_MESSAGE,
+            ),
+            cause=exc,
+        )
+
+    if decision.allowed:
+        return
+
+    retry_after = max(1, decision.retry_after_seconds)
+    if decision.capacity_exhausted:
+        logger.warning(
+            "Rate limit capacity exhausted on scope=playback_events retry_after=%s",
+            retry_after,
+        )
+        _raise_app_error_from_response(
+            build_rate_limit_busy_response(
+                decision.retry_after_seconds,
+                code=_PLAYBACK_BUSY_CODE,
+                message=_PLAYBACK_BUSY_MESSAGE,
+            )
+        )
+
+    logger.warning(
+        "Rate limit exceeded on scope=playback_events retry_after=%s",
+        retry_after,
+    )
+    _raise_app_error_from_response(build_rate_limit_response(decision.retry_after_seconds))
+
+
+def get_playback_events_service(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    storage: Annotated[MediaStorage, Depends(get_playback_storage)],
+) -> PlaybackService:
+    """Build a PlaybackService wired for play-event recording on the request DB session."""
+    settings = get_settings()
+    return PlaybackService(
+        catalog_repo=CatalogRepository(session),
+        storage=storage,
+        url_ttl_seconds=settings.media_url_ttl_seconds,
+        db_session=session,
+        playback_repo=PlaybackRepository(session),
+    )
+
+
+@router.post(
+    "/playback/events",
+    response_model=PlayEventRecordResponse,
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        status.HTTP_200_OK: {
+            "model": PlayEventRecordResponse,
+            "description": "Event deduplicated or below meaningful-play threshold",
+        }
+    },
+    dependencies=[
+        Depends(require_origin_and_referer),
+        Depends(require_csrf),
+        Depends(require_playback_events_user_rate_limit),
+    ],
+)
+async def record_play_event(
+    payload: PlayEventCreateRequest,
+    response: Response,
+    current_user: Annotated[User, Depends(get_current_user)],
+    service: Annotated[PlaybackService, Depends(get_playback_events_service)],
+) -> PlayEventRecordResponse:
+    """Record or deduplicate a single best-effort listening event for the current user."""
+    result = await service.record_play_event(
+        user_id=current_user.id,
+        request=payload,
+    )
+    response.status_code = (
+        status.HTTP_201_CREATED if result.reason == "recorded" else status.HTTP_200_OK
+    )
+    return result
