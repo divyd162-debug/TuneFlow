@@ -9,7 +9,7 @@ import httpx
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.routing import APIRoute
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.core.config import get_settings
@@ -17,6 +17,7 @@ from app.core.database import get_db_session
 from app.core.rate_limit import SlidingWindowRateLimiter
 from app.core.security import CsrfService
 from app.main import create_app
+from app.models.catalog import Track
 from app.models.playback import PlayEvent
 from app.modules.auth.dependencies import (
     get_auth_rate_limiters,
@@ -710,3 +711,211 @@ async def test_playback_events_route_mounted_once_openapi_and_playback_url_uncha
     assert body["content_type"] == "audio/mpeg"
     assert body["duration_ms"] == 214_000
     assert "/api/v1/media/stream?" in body["url"]
+
+
+# ---------------------------------------------------------------------------
+# E. Recently played history API (GET /api/v1/me/recently-played)
+# ---------------------------------------------------------------------------
+
+
+def _assert_no_store_headers(response: httpx.Response) -> None:
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers["pragma"] == "no-cache"
+
+
+async def test_recently_played_api_auth_validation_cache_headers_and_isolation(
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    playback_events_env: Path,
+) -> None:
+    await seed_catalog(db_session, verify_media=False)
+    track_1, track_2, track_3, track_4 = (
+        _id("track:1"),
+        _id("track:2"),
+        _id("track:3"),
+        _id("track:4"),
+    )
+    local_app, client_a = _build_client(db_engine)
+    async with (
+        client_a,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=local_app),
+            base_url="http://testserver",
+        ) as client_b,
+    ):
+        # Anonymous request -> 401 unauthenticated.
+        anon = await client_a.get("/api/v1/me/recently-played")
+        _assert_error_envelope(anon, status_code=401, code="unauthenticated")
+
+        user_a_id = await _register_user(
+            client_a,
+            email="rp-api-a@example.com",
+            display_name="RP API A",
+        )
+        user_b_id = await _register_user(
+            client_b,
+            email="rp-api-b@example.com",
+            display_name="RP API B",
+        )
+
+        # Safe GET works with no Origin or CSRF headers; empty history returns exact envelope.
+        empty = await client_a.get("/api/v1/me/recently-played")
+        assert empty.status_code == 200
+        _assert_no_store_headers(empty)
+        assert empty.json() == {"items": [], "page": 1, "page_size": 20, "total": 0}
+
+        # Arbitrary Origin is also ignored on this safe GET (no Origin/CSRF enforcement).
+        with_untrusted_origin = await client_a.get(
+            "/api/v1/me/recently-played",
+            headers={"Origin": "https://evil.example"},
+        )
+        assert with_untrusted_origin.status_code == 200
+        _assert_no_store_headers(with_untrusted_origin)
+
+        # Pagination validation bounds (page >= 1, 1 <= page_size <= 50).
+        for query in ("page=0", "page_size=0", "page_size=51"):
+            bad = await client_a.get(f"/api/v1/me/recently-played?{query}")
+            _assert_error_envelope(bad, status_code=422, code="validation_error")
+
+        # Record qualifying events via POST /api/v1/playback/events.
+        headers_a = await _csrf_headers(client_a)
+        headers_b = await _csrf_headers(client_b)
+        spoofed_newer = datetime.now(UTC) + timedelta(minutes=2)
+        older_started = datetime.now(UTC) - timedelta(hours=2)
+
+        async def _post_event(
+            client: httpx.AsyncClient,
+            headers: dict[str, str],
+            track_id: uuid.UUID,
+            key: str,
+            played_ms: int,
+            started_at: datetime,
+            source: str | None,
+        ) -> uuid.UUID:
+            resp = await client.post(
+                "/api/v1/playback/events",
+                headers=headers,
+                json=_valid_event_payload(
+                    track_id,
+                    idempotency_key=key,
+                    played_ms=played_ms,
+                    started_at=started_at,
+                    source=source,
+                ),
+            )
+            assert resp.status_code == 201
+            return uuid.UUID(resp.json()["event"]["id"])
+
+        ev_t1_old = await _post_event(
+            client_a, headers_a, track_1, "rp_api_t1_old_01", 90_000, spoofed_newer, "search"
+        )
+        ev_t1_new = await _post_event(
+            client_a, headers_a, track_1, "rp_api_t1_new_01", 31_000, older_started, "playlist"
+        )
+        ev_t2 = await _post_event(
+            client_a, headers_a, track_2, "rp_api_t2_000001", 32_000, older_started, "album"
+        )
+        ev_t3 = await _post_event(
+            client_a, headers_a, track_3, "rp_api_t3_000001", 33_000, spoofed_newer, None
+        )
+        ev_t4_arch = await _post_event(
+            client_a, headers_a, track_4, "rp_api_t4_000001", 34_000, spoofed_newer, "home"
+        )
+        await _post_event(
+            client_b, headers_b, track_1, "rp_api_b_t1_0001", 55_000, spoofed_newer, "liked"
+        )
+
+        # Assign deterministic server created_at timestamps (with t2/t3 tie) and archive track_4.
+        t_old = datetime(2026, 12, 21, 9, 0, 0, tzinfo=UTC)
+        t_tie = datetime(2026, 12, 21, 10, 0, 0, tzinfo=UTC)
+        t_top = datetime(2026, 12, 21, 11, 0, 0, tzinfo=UTC)
+        for ev_id, ts in (
+            (ev_t1_old, t_old),
+            (ev_t1_new, t_top),
+            (ev_t2, t_tie),
+            (ev_t3, t_tie),
+            (ev_t4_arch, t_top + timedelta(minutes=5)),
+        ):
+            await db_session.execute(
+                update(PlayEvent).where(PlayEvent.id == ev_id).values(created_at=ts)
+            )
+        await db_session.execute(update(Track).where(Track.id == track_4).values(status="archived"))
+        await db_session.commit()
+
+        tie_order = sorted([(ev_t2, track_2, 32_000, "album"), (ev_t3, track_3, 33_000, None)])
+        tie_winner_id, tie_winner_track, tie_winner_ms, tie_winner_src = tie_order[1]
+        tie_loser_id, tie_loser_track, tie_loser_ms, tie_loser_src = tie_order[0]
+        del tie_winner_id, tie_loser_id
+
+        # Page 1 (page_size=2); caller-supplied ?user_id=<user_b_id> is ignored.
+        page_1 = await client_a.get(
+            f"/api/v1/me/recently-played?page=1&page_size=2&user_id={user_b_id}"
+        )
+        assert page_1.status_code == 200
+        _assert_no_store_headers(page_1)
+        body_1 = page_1.json()
+        assert body_1["page"] == 1
+        assert body_1["page_size"] == 2
+        assert body_1["total"] == 3
+        assert len(body_1["items"]) == 2
+        assert set(body_1["items"][0].keys()) == {"track", "played_at", "played_ms", "source"}
+        assert body_1["items"][0]["track"]["id"] == str(track_1)
+        assert datetime.fromisoformat(body_1["items"][0]["played_at"]).astimezone(UTC) == t_top
+        assert body_1["items"][0]["played_ms"] == 31_000
+        assert body_1["items"][0]["source"] == "playlist"
+        assert body_1["items"][1]["track"]["id"] == str(tie_winner_track)
+        assert body_1["items"][1]["played_ms"] == tie_winner_ms
+        assert body_1["items"][1]["source"] == tie_winner_src
+        assert datetime.fromisoformat(body_1["items"][1]["played_at"]).astimezone(UTC) == t_tie
+
+        # Page 2 (page_size=2) returns the remaining tie item.
+        page_2 = await client_a.get("/api/v1/me/recently-played?page=2&page_size=2")
+        assert page_2.status_code == 200
+        _assert_no_store_headers(page_2)
+        body_2 = page_2.json()
+        assert body_2["total"] == 3
+        assert len(body_2["items"]) == 1
+        assert body_2["items"][0]["track"]["id"] == str(tie_loser_track)
+        assert body_2["items"][0]["played_ms"] == tie_loser_ms
+        assert body_2["items"][0]["source"] == tie_loser_src
+
+        # Out-of-range page preserves accurate distinct-track total.
+        page_99 = await client_a.get("/api/v1/me/recently-played?page=99&page_size=2")
+        assert page_99.status_code == 200
+        _assert_no_store_headers(page_99)
+        assert page_99.json() == {"items": [], "page": 99, "page_size": 2, "total": 3}
+
+        # User B sees only their own event even when passing ?user_id=<user_a_id>.
+        resp_b = await client_b.get(f"/api/v1/me/recently-played?user_id={user_a_id}")
+        assert resp_b.status_code == 200
+        _assert_no_store_headers(resp_b)
+        body_b = resp_b.json()
+        assert body_b["total"] == 1
+        assert body_b["items"][0]["track"]["id"] == str(track_1)
+        assert body_b["items"][0]["played_ms"] == 55_000
+        assert body_b["items"][0]["source"] == "liked"
+
+
+def test_recently_played_route_mounted_once_and_openapi(app: FastAPI) -> None:
+    matching_get = [
+        route
+        for full_path, route in _iter_api_routes(app.routes)
+        if full_path == "/api/v1/me/recently-played" and "GET" in route.methods
+    ]
+    assert len(matching_get) == 1
+
+    openapi = app.openapi()
+    assert "/api/v1/me/recently-played" in openapi["paths"]
+    assert "/api/v1/playback/events" in openapi["paths"]
+    assert "/api/v1/tracks/{track_id}/playback-url" in openapi["paths"]
+
+    get_op = openapi["paths"]["/api/v1/me/recently-played"]["get"]
+    params = {param["name"]: param["schema"] for param in get_op["parameters"]}
+    assert params["page"]["default"] == 1
+    assert params["page"]["minimum"] == 1
+    assert params["page_size"]["default"] == 20
+    assert params["page_size"]["minimum"] == 1
+    assert params["page_size"]["maximum"] == 50
+    assert get_op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"] == (
+        "#/components/schemas/PaginatedResponse_RecentlyPlayedItem_"
+    )

@@ -7,6 +7,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.errors import AppError
 from app.models.playback import PlayEvent
 from app.modules.catalog.repository import CatalogRepository
+from app.modules.catalog.schemas import PaginatedResponse
+from app.modules.catalog.service import map_track_summary
 from app.modules.media.interface import MediaStorage
 from app.modules.playback.repository import PlaybackRepository
 from app.modules.playback.schemas import (
@@ -14,6 +16,7 @@ from app.modules.playback.schemas import (
     PlayEventCreateRequest,
     PlayEventRead,
     PlayEventRecordResponse,
+    RecentlyPlayedItem,
 )
 
 SHORT_TRACK_MIN_THRESHOLD_MS = 1_000
@@ -190,3 +193,35 @@ class PlaybackService:
         )
         await self._db.commit()
         return response
+
+    async def list_recently_played(
+        self,
+        *,
+        user_id: uuid.UUID,
+        page: int,
+        page_size: int,
+    ) -> PaginatedResponse[RecentlyPlayedItem]:
+        """Return paginated latest play event per published track ordered by server created_at."""
+        if self._playback_repo is None:
+            raise RuntimeError("PlaybackService requires playback_repo to list recently played")
+
+        rows, total = await self._playback_repo.list_recently_played(
+            user_id=user_id,
+            page=page,
+            page_size=page_size,
+        )
+        items = [
+            RecentlyPlayedItem(
+                track=map_track_summary(event.track),
+                played_at=event.created_at,
+                played_ms=event.played_ms,
+                source=event.source,
+            )
+            for event in rows
+        ]
+        return PaginatedResponse(
+            items=items,
+            page=page,
+            page_size=page_size,
+            total=total,
+        )

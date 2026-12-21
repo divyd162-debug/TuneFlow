@@ -3,10 +3,12 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
+from app.models.catalog import Track, TrackArtist, TrackGenre
 from app.models.playback import PlayEvent
 
 
@@ -59,3 +61,64 @@ class PlaybackRepository:
             .execution_options(populate_existing=True)
         )
         return await self._session.scalar(stmt)
+
+    async def list_recently_played(
+        self,
+        *,
+        user_id: uuid.UUID,
+        page: int,
+        page_size: int,
+    ) -> tuple[list[PlayEvent], int]:
+        """Return paginated latest play per published track ordered by created_at DESC, id DESC."""
+        total_stmt = (
+            select(func.count(func.distinct(PlayEvent.track_id)))
+            .select_from(PlayEvent)
+            .join(Track, Track.id == PlayEvent.track_id)
+            .where(
+                PlayEvent.user_id == user_id,
+                Track.status == "published",
+            )
+        )
+        total = int((await self._session.execute(total_stmt)).scalar_one())
+        if total == 0:
+            return [], 0
+
+        ranked = (
+            select(
+                PlayEvent.id.label("event_id"),
+                PlayEvent.created_at.label("event_created_at"),
+                func.row_number()
+                .over(
+                    partition_by=PlayEvent.track_id,
+                    order_by=(PlayEvent.created_at.desc(), PlayEvent.id.desc()),
+                )
+                .label("row_num"),
+            )
+            .join(Track, Track.id == PlayEvent.track_id)
+            .where(
+                PlayEvent.user_id == user_id,
+                Track.status == "published",
+            )
+            .subquery("ranked_play_events")
+        )
+
+        stmt = (
+            select(PlayEvent)
+            .join(ranked, PlayEvent.id == ranked.c.event_id)
+            .where(ranked.c.row_num == 1)
+            .options(
+                selectinload(PlayEvent.track).selectinload(Track.album),
+                selectinload(PlayEvent.track)
+                .selectinload(Track.artist_credits)
+                .selectinload(TrackArtist.artist),
+                selectinload(PlayEvent.track)
+                .selectinload(Track.track_genres)
+                .selectinload(TrackGenre.genre),
+            )
+            .order_by(ranked.c.event_created_at.desc(), ranked.c.event_id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+            .execution_options(populate_existing=True)
+        )
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all()), total

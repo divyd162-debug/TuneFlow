@@ -4,7 +4,7 @@ import time
 import uuid
 from typing import Annotated, NoReturn
 
-from fastapi import APIRouter, Depends, Request, Response, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,6 +27,7 @@ from app.modules.auth.dependencies import (
     require_origin_and_referer,
 )
 from app.modules.catalog.repository import CatalogRepository
+from app.modules.catalog.schemas import PaginatedResponse
 from app.modules.media.interface import MediaStorage
 from app.modules.media.local import LocalStorage
 from app.modules.playback.repository import PlaybackRepository
@@ -34,6 +35,7 @@ from app.modules.playback.schemas import (
     PlaybackUrlResponse,
     PlayEventCreateRequest,
     PlayEventRecordResponse,
+    RecentlyPlayedItem,
 )
 from app.modules.playback.service import PlaybackService
 
@@ -42,6 +44,10 @@ router = APIRouter(tags=["playback"])
 
 _PLAYBACK_BUSY_CODE = "playback_service_busy"
 _PLAYBACK_BUSY_MESSAGE = "Playback service is temporarily busy. Please try again later."
+_NO_STORE_HEADERS = {
+    "Cache-Control": "private, no-store",
+    "Pragma": "no-cache",
+}
 
 
 def _raise_app_error_from_response(
@@ -261,4 +267,22 @@ async def record_play_event(
     response.status_code = (
         status.HTTP_201_CREATED if result.reason == "recorded" else status.HTTP_200_OK
     )
+    return result
+
+
+@router.get("/me/recently-played", response_model=PaginatedResponse[RecentlyPlayedItem])
+async def list_recently_played(
+    response: Response,
+    current_user: Annotated[User, Depends(get_current_user)],
+    service: Annotated[PlaybackService, Depends(get_playback_events_service)],
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> PaginatedResponse[RecentlyPlayedItem]:
+    """Return the authenticated user's collapsed recently-played listening history."""
+    result = await service.list_recently_played(
+        user_id=current_user.id,
+        page=page,
+        page_size=page_size,
+    )
+    response.headers.update(_NO_STORE_HEADERS)
     return result

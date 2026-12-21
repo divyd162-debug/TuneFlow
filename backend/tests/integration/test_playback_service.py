@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, event, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -29,6 +29,7 @@ from app.modules.playback.service import (
     PlaybackService,
     compute_meaningful_play_threshold_ms,
 )
+from scripts.seed import _id, seed_catalog
 
 
 class _UnusedStorage:
@@ -1268,3 +1269,245 @@ async def test_service_autobegun_session_and_error_recovery(
             user_id=user_id,
             request=_make_request(surviving_track.id),
         )
+
+
+# ---------------------------------------------------------------------------
+# Recently played repository & service queries
+# ---------------------------------------------------------------------------
+
+
+async def test_repository_list_recently_played_dedup_ordering_ties_filtering_and_pagination(
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+) -> None:
+    await seed_catalog(db_session, verify_media=False)
+    user_a = await _create_user(db_session, "rp-a")
+    user_b = await _create_user(db_session, "rp-b")
+    repo = PlaybackRepository(db_session)
+
+    t1, t2, t3 = _id("track:1"), _id("track:2"), _id("track:3")
+    draft_track = _id("track:10-draft")
+    archived_track = _id("track:9-archived")
+
+    # Empty history returns ([], 0).
+    assert await repo.list_recently_played(user_id=user_a.id, page=1, page_size=20) == ([], 0)
+
+    t_old = datetime(2026, 12, 20, 10, 0, 0, tzinfo=UTC)
+    t_mid = datetime(2026, 12, 20, 11, 0, 0, tzinfo=UTC)
+    t_new = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+    spoofed_future = datetime(2026, 12, 21, 10, 0, 0, tzinfo=UTC)
+
+    # Same track t1: older created_at has newer spoofed started_at and larger played_ms.
+    # Newer created_at event must still win.
+    t1_older = PlayEvent(
+        id=uuid.UUID("ffffffff-0000-0000-0000-000000000001"),
+        user_id=user_a.id,
+        track_id=t1,
+        idempotency_key="rp_t1_older_0001",
+        started_at=spoofed_future,
+        played_ms=120_000,
+        source="search",
+        created_at=t_old,
+    )
+    t1_latest = PlayEvent(
+        id=uuid.UUID("00000000-0000-0000-0000-000000000002"),
+        user_id=user_a.id,
+        track_id=t1,
+        idempotency_key="rp_t1_latest_002",
+        started_at=t_old,
+        played_ms=30_000,
+        source="playlist",
+        created_at=t_new,
+    )
+
+    # Same track t2 with identical created_at: greater UUID id wins deterministically.
+    t2_low_id = PlayEvent(
+        id=uuid.UUID("10000000-0000-0000-0000-000000000001"),
+        user_id=user_a.id,
+        track_id=t2,
+        idempotency_key="rp_t2_tie_low_01",
+        started_at=spoofed_future,
+        played_ms=90_000,
+        source="album",
+        created_at=t_mid,
+    )
+    t2_high_id = PlayEvent(
+        id=uuid.UUID("90000000-0000-0000-0000-000000000002"),
+        user_id=user_a.id,
+        track_id=t2,
+        idempotency_key="rp_t2_tie_high_2",
+        started_at=t_old,
+        played_ms=35_000,
+        source="liked",
+        created_at=t_mid,
+    )
+
+    # Different track t3 shares t_mid with t2_high_id (smaller id than t2_high_id -> after t2).
+    t3_mid = PlayEvent(
+        id=uuid.UUID("50000000-0000-0000-0000-000000000003"),
+        user_id=user_a.id,
+        track_id=t3,
+        idempotency_key="rp_t3_mid_000003",
+        started_at=spoofed_future,
+        played_ms=40_000,
+        source=None,
+        created_at=t_mid,
+    )
+
+    # Draft, archived, and other-user events must be excluded from rows and total.
+    draft_ev = PlayEvent(
+        user_id=user_a.id,
+        track_id=draft_track,
+        idempotency_key="rp_draft_0000001",
+        started_at=spoofed_future,
+        played_ms=30_000,
+        source="home",
+        created_at=spoofed_future,
+    )
+    archived_ev = PlayEvent(
+        user_id=user_a.id,
+        track_id=archived_track,
+        idempotency_key="rp_archived_0001",
+        started_at=spoofed_future,
+        played_ms=30_000,
+        source="home",
+        created_at=spoofed_future,
+    )
+    user_b_ev = PlayEvent(
+        user_id=user_b.id,
+        track_id=_id("track:4"),
+        idempotency_key="rp_user_b_000001",
+        started_at=spoofed_future,
+        played_ms=30_000,
+        source="home",
+        created_at=spoofed_future,
+    )
+
+    db_session.add_all(
+        [t1_older, t1_latest, t2_low_id, t2_high_id, t3_mid, draft_ev, archived_ev, user_b_ev]
+    )
+    await db_session.commit()
+
+    # Count SQL statements executed to confirm selectinload avoids N+1 queries.
+    sql_statements: list[str] = []
+
+    def _capture_sql(*args: object) -> None:
+        sql_statements.append(str(args[2]))
+
+    event.listen(db_engine.sync_engine, "before_cursor_execute", _capture_sql)
+    try:
+        rows, total = await repo.list_recently_played(user_id=user_a.id, page=1, page_size=20)
+    finally:
+        event.remove(db_engine.sync_engine, "before_cursor_execute", _capture_sql)
+
+    # Distinct published tracks for user_a = 3 (not 5 raw published rows, not 7 total user_a rows).
+    assert total == 3
+    assert [r.id for r in rows] == [t1_latest.id, t2_high_id.id, t3_mid.id]
+    assert [r.track_id for r in rows] == [t1, t2, t3]
+    assert rows[0].played_ms == 30_000
+    assert rows[0].source == "playlist"
+    assert rows[1].played_ms == 35_000
+    assert rows[1].source == "liked"
+    assert rows[2].source is None
+    # Constant query count (count + ranked select + batched selectinloads), no N+1.
+    assert len(sql_statements) <= 8
+
+    # Repeated calls are deterministic and eager-loaded relationships satisfy lazy="raise".
+    rows_repeat, total_repeat = await repo.list_recently_played(
+        user_id=user_a.id,
+        page=1,
+        page_size=20,
+    )
+    assert total_repeat == 3
+    assert [r.id for r in rows_repeat] == [t1_latest.id, t2_high_id.id, t3_mid.id]
+    for row in rows_repeat:
+        assert row.track.album.title
+        assert len(row.track.artist_credits) >= 1
+        assert row.track.artist_credits[0].artist.name
+        assert all(tg.genre.slug for tg in row.track.track_genres)
+
+    # Pagination is applied after deduplication.
+    page_1, total_1 = await repo.list_recently_played(user_id=user_a.id, page=1, page_size=2)
+    page_2, total_2 = await repo.list_recently_played(user_id=user_a.id, page=2, page_size=2)
+    page_99, total_99 = await repo.list_recently_played(user_id=user_a.id, page=99, page_size=2)
+    assert (total_1, total_2, total_99) == (3, 3, 3)
+    assert [r.id for r in page_1] == [t1_latest.id, t2_high_id.id]
+    assert [r.id for r in page_2] == [t3_mid.id]
+    assert page_99 == []
+
+    # User B sees only their own published history.
+    b_rows, b_total = await repo.list_recently_played(user_id=user_b.id, page=1, page_size=20)
+    assert b_total == 1
+    assert [r.id for r in b_rows] == [user_b_ev.id]
+
+
+async def test_service_list_recently_played_mapping_read_only_and_missing_repo(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await seed_catalog(db_session, verify_media=False)
+    user = await _create_user(db_session, "rp-svc")
+    track_id = _id("track:1")
+
+    server_created_at = datetime(2026, 12, 21, 14, 0, 0, tzinfo=UTC)
+    client_started_at = datetime(2026, 12, 21, 13, 30, 0, tzinfo=UTC)
+    db_session.add(
+        PlayEvent(
+            user_id=user.id,
+            track_id=track_id,
+            idempotency_key="rp_svc_event_001",
+            started_at=client_started_at,
+            played_ms=42_000,
+            source="queue",
+            created_at=server_created_at,
+        )
+    )
+    await db_session.commit()
+
+    commit_calls = 0
+    rollback_calls = 0
+    orig_commit = db_session.commit
+    orig_rollback = db_session.rollback
+
+    async def _spy_commit() -> None:
+        nonlocal commit_calls
+        commit_calls += 1
+        await orig_commit()
+
+    async def _spy_rollback() -> None:
+        nonlocal rollback_calls
+        rollback_calls += 1
+        await orig_rollback()
+
+    monkeypatch.setattr(db_session, "commit", _spy_commit)
+    monkeypatch.setattr(db_session, "rollback", _spy_rollback)
+
+    service = _build_service(db_session)
+    result = await service.list_recently_played(user_id=user.id, page=1, page_size=10)
+    assert commit_calls == 0
+    assert rollback_calls == 0
+    assert result.page == 1
+    assert result.page_size == 10
+    assert result.total == 1
+    assert len(result.items) == 1
+
+    item = result.items[0]
+    assert item.played_at.astimezone(UTC) == server_created_at
+    assert item.played_at.astimezone(UTC) != client_started_at
+    assert item.played_ms == 42_000
+    assert item.source == "queue"
+    assert item.track.id == track_id
+    assert item.track.title == "Glass Skyline"
+    assert item.track.duration_ms == 214_000
+    assert item.track.album.title
+    assert len(item.track.artists) >= 1
+    assert len(item.track.genres) >= 1
+
+    # Calling list_recently_played without playback_repo fails loudly.
+    url_only_service = PlaybackService(
+        catalog_repo=CatalogRepository(db_session),
+        storage=_UnusedStorage(),
+        url_ttl_seconds=600,
+    )
+    with pytest.raises(RuntimeError, match="playback_repo"):
+        await url_only_service.list_recently_played(user_id=user.id, page=1, page_size=10)
