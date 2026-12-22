@@ -126,6 +126,10 @@ async function parseResponse<T>(response: Response): Promise<T> {
   return (await response.json()) as T;
 }
 
+export function getSessionEpoch(): number {
+  return csrfEpoch;
+}
+
 export function clearCsrfToken(): void {
   inMemoryCsrfToken = null;
   csrfEpoch += 1;
@@ -197,6 +201,7 @@ async function sendRequest<T>(
   options: ApiRequestOptions,
   hasRetriedCsrf = false
 ): Promise<T> {
+  const requestEpoch = csrfEpoch;
   const isUnsafe = UNSAFE_METHODS.has(method);
   const shouldAttachCsrf = isUnsafe && !options.skipCsrf;
   const headers: Record<string, string> = {
@@ -210,6 +215,9 @@ async function sendRequest<T>(
   let sentCsrfToken: string | null = null;
   if (shouldAttachCsrf) {
     sentCsrfToken = await fetchCsrfToken();
+    if (requestEpoch !== csrfEpoch) {
+      throw new DOMException("Session changed before request was sent", "AbortError");
+    }
     headers["X-CSRF-Token"] = sentCsrfToken;
   }
 
@@ -230,13 +238,21 @@ async function sendRequest<T>(
         err.code === "csrf_invalid" &&
         shouldAttachCsrf &&
         !hasRetriedCsrf &&
-        sentCsrfToken !== null
+        sentCsrfToken !== null &&
+        requestEpoch === csrfEpoch
       ) {
         await refreshCsrfAfterInvalid(sentCsrfToken);
+        if (requestEpoch !== csrfEpoch) {
+          throw err;
+        }
         return sendRequest<T>(method, path, serializedBody, options, true);
       }
 
-      if (err.status === 401 && !options.skipAuthInvalidation) {
+      if (
+        err.status === 401 &&
+        !options.skipAuthInvalidation &&
+        requestEpoch === csrfEpoch
+      ) {
         clearCsrfToken();
         onUnauthenticatedHandler?.();
       }
@@ -268,7 +284,7 @@ export async function apiPost<T>(
 
 export async function apiPut<T>(
   path: string,
-  body: unknown = {},
+  body?: unknown,
   options?: ApiRequestOptions
 ): Promise<T> {
   const serializedBody = body === undefined ? undefined : JSON.stringify(body);

@@ -8,6 +8,7 @@ import {
   apiPut,
   clearCsrfToken,
   fetchCsrfToken,
+  getSessionEpoch,
   setUnauthenticatedHandler,
 } from "@/shared/api/client";
 import { requestPlaybackUrl } from "@/shared/api/playback";
@@ -333,5 +334,196 @@ describe("API client & CSRF lifecycle", () => {
       // Remove own property override cleanly so document falls back to Document.prototype.cookie
       delete (document as unknown as Record<string, unknown>).cookie;
     }
+  });
+
+  it("tracks session epoch across clearCsrfToken without bumping on csrf_invalid refresh", async () => {
+    const startEpoch = getSessionEpoch();
+    clearCsrfToken();
+    const afterClear = getSessionEpoch();
+    expect(afterClear).toBeGreaterThan(startEpoch);
+
+    let csrfCall = 0;
+    let patchCall = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).endsWith("/auth/csrf")) {
+          csrfCall += 1;
+          return jsonResponse({ csrf_token: `v1.s.tok${csrfCall}` });
+        }
+        patchCall += 1;
+        if (patchCall === 1) {
+          return jsonResponse(
+            { error: { code: "csrf_invalid", message: "CSRF failed", request_id: "r-ep" } },
+            403
+          );
+        }
+        return jsonResponse({ ok: true });
+      })
+    );
+
+    await apiPatch("/users/me", { display_name: "Same Session" });
+    expect(getSessionEpoch()).toBe(afterClear);
+    expect(patchCall).toBe(2);
+  });
+
+  it("prevents stale User A 401 responses from clearing User B session or CSRF token", async () => {
+    const onUnauth = vi.fn();
+    setUnauthenticatedHandler(onUnauth);
+
+    let resolveUserAReq1!: (res: Response) => void;
+    let resolveUserAReq2!: (res: Response) => void;
+    let userAReqCount = 0;
+    let csrfCall = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/auth/csrf")) {
+          csrfCall += 1;
+          return Promise.resolve(jsonResponse({ csrf_token: csrfCall === 1 ? "v1.s.userA" : "v1.s.userB" }));
+        }
+        if (url.endsWith("/me/liked-tracks")) {
+          userAReqCount += 1;
+          return new Promise<Response>((resolve) => {
+            if (userAReqCount === 1) {
+              resolveUserAReq1 = resolve;
+            } else {
+              resolveUserAReq2 = resolve;
+            }
+          });
+        }
+        return Promise.resolve(jsonResponse({ ok: true }));
+      })
+    );
+
+    // User A bootstraps CSRF and starts two concurrent requests.
+    await fetchCsrfToken();
+    const p1 = apiGet("/me/liked-tracks");
+    const p2 = apiGet("/me/liked-tracks");
+
+    // Transition to User B.
+    clearCsrfToken();
+    expect(await fetchCsrfToken()).toBe("v1.s.userB");
+
+    // Both stale User A requests return 401 afterward.
+    resolveUserAReq1(
+      jsonResponse(
+        { error: { code: "unauthenticated", message: "Expired", request_id: "uA-1" } },
+        401
+      )
+    );
+    resolveUserAReq2(
+      jsonResponse(
+        { error: { code: "unauthenticated", message: "Expired", request_id: "uA-2" } },
+        401
+      )
+    );
+
+    await expect(p1).rejects.toMatchObject({ status: 401 });
+    await expect(p2).rejects.toMatchObject({ status: 401 });
+
+    expect(onUnauth).not.toHaveBeenCalled();
+    // User B's cached token must remain intact (no extra /auth/csrf call).
+    expect(await fetchCsrfToken()).toBe("v1.s.userB");
+    expect(csrfCall).toBe(2);
+  });
+
+  it("fires unauthenticated handler only once for concurrent same-session 401 responses", async () => {
+    const onUnauth = vi.fn();
+    setUnauthenticatedHandler(onUnauth);
+
+    let resolve1!: (res: Response) => void;
+    let resolve2!: (res: Response) => void;
+    let call = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => {
+        call += 1;
+        return new Promise<Response>((resolve) => {
+          if (call === 1) resolve1 = resolve;
+          else resolve2 = resolve;
+        });
+      })
+    );
+
+    const p1 = apiGet("/me/liked-tracks");
+    const p2 = apiGet("/me/playlists");
+    resolve1(
+      jsonResponse({ error: { code: "unauthenticated", message: "Expired", request_id: "1" } }, 401)
+    );
+    resolve2(
+      jsonResponse({ error: { code: "unauthenticated", message: "Expired", request_id: "2" } }, 401)
+    );
+
+    await expect(p1).rejects.toMatchObject({ status: 401 });
+    await expect(p2).rejects.toMatchObject({ status: 401 });
+    expect(onUnauth).toHaveBeenCalledTimes(1);
+  });
+
+  it("prevents stale User A 403 csrf_invalid from refreshing or replaying under User B", async () => {
+    let resolveUserAMutation!: (res: Response) => void;
+    let csrfCalls = 0;
+    let playlistPostCalls = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/auth/csrf")) {
+          csrfCalls += 1;
+          return Promise.resolve(jsonResponse({ csrf_token: csrfCalls === 1 ? "v1.s.userA" : "v1.s.userB" }));
+        }
+        if (url.endsWith("/playlists")) {
+          playlistPostCalls += 1;
+          return new Promise<Response>((resolve) => {
+            resolveUserAMutation = resolve;
+          });
+        }
+        return Promise.resolve(jsonResponse({}));
+      })
+    );
+
+    await fetchCsrfToken();
+    const userAPost = apiPost("/playlists", { name: "User A Secret" });
+    await Promise.resolve();
+
+    // User B logs in before User A's mutation returns 403 csrf_invalid.
+    clearCsrfToken();
+    expect(await fetchCsrfToken()).toBe("v1.s.userB");
+
+    resolveUserAMutation(
+      jsonResponse(
+        { error: { code: "csrf_invalid", message: "CSRF validation failed", request_id: "uA-csrf" } },
+        403
+      )
+    );
+
+    await expect(userAPost).rejects.toMatchObject({ status: 403, code: "csrf_invalid" });
+    expect(playlistPostCalls).toBe(1);
+    expect(csrfCalls).toBe(2);
+    expect(await fetchCsrfToken()).toBe("v1.s.userB");
+  });
+
+  it("aborts an unsafe mutation if the session changes during CSRF bootstrap", async () => {
+    let resolveCsrf!: (res: Response) => void;
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      if (String(input).endsWith("/auth/csrf")) {
+        return new Promise<Response>((resolve) => {
+          resolveCsrf = resolve;
+        });
+      }
+      return Promise.resolve(jsonResponse({ ok: true }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const pendingPost = apiPost("/playlists", { name: "Stale Bootstrap" });
+    clearCsrfToken();
+    resolveCsrf(jsonResponse({ csrf_token: "v1.s.old" }));
+
+    await expect(pendingPost).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchMock.mock.calls.filter(([u]) => String(u).endsWith("/playlists"))).toHaveLength(0);
   });
 });

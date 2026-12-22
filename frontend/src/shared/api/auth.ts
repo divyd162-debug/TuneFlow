@@ -13,6 +13,7 @@ import {
   fetchCsrfToken,
   setUnauthenticatedHandler,
 } from "@/shared/api/client";
+import { purgeLibraryCache } from "@/shared/api/library";
 
 export type UserRole = "listener" | "admin";
 
@@ -65,6 +66,7 @@ export function clearAuthState(queryClient: QueryClient): void {
   clearCsrfToken();
   queryClient.setQueryData<AuthUser | null>(authQueryKeys.me, null);
   queryClient.removeQueries({ queryKey: authQueryKeys.profile });
+  purgeLibraryCache(queryClient);
 }
 
 export function registerAuthUnauthenticatedHandler(
@@ -119,6 +121,7 @@ async function completeAuthSessionTransition(
 ): Promise<void> {
   clearCsrfToken();
   queryClient.setQueryData<AuthUser | null>(authQueryKeys.me, user);
+  purgeLibraryCache(queryClient);
   await queryClient.invalidateQueries({ queryKey: authQueryKeys.profile });
   try {
     await fetchCsrfToken(true);
