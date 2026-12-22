@@ -1,6 +1,6 @@
 # TuneFlow — Milestone Implementation Roadmap
 
-**Phase:** Active Implementation (M0–M4 Complete; M5 In Progress [M5.1 & M5.2 Complete, M5.3–M5.6 Pending]; M6–M8 Planned)
+**Phase:** Active Implementation (M0–M4 Complete; M5 In Progress [M5.1–M5.4 Complete, M5.5–M5.6 Pending]; M6–M8 Planned)
 **Source of Truth:** [TuneFlow_Technical_Blueprint.md](TuneFlow_Technical_Blueprint.md)
 
 ---
@@ -155,12 +155,14 @@ Build strictly one milestone at a time. Each milestone ends with passing tests, 
 
 ---
 
-### Milestone M5 — Library, Playlists & Listening History *(In Progress — M5.1 & M5.2 Complete; M5.3–M5.6 Pending)*
+### Milestone M5 — Library, Playlists & Listening History *(In Progress — M5.1–M5.4 Complete; M5.5–M5.6 Pending)*
 - **Planning Docs:** [m5-architecture.md](m5-architecture.md) · [m5-implementation-plan.md](m5-implementation-plan.md) (`M5.1`–`M5.6`)
-- **Stage Status (`main` @ `13e009e346f59086961cae6c3b480eb9d46fc2f6`):**
+- **Stage Status (`main` @ `775e495585dff971070640c3544356bf2f525210`, CI run `50895856105`):**
   - **M5.1 *(Complete)*:** `f0c06f33e1a2117657529d637825ab54d37c5b8a` — `models/{library,playlist,playback}.py`, `0004_library_playlists_history.py`, `test_migrations.py`, `test_m5_schema_constraints.py`.
   - **M5.2 *(Complete & Published)*:** `13e009e346f59086961cae6c3b480eb9d46fc2f6` (CI run `50045588748`) — `modules/library/*` (`GET /me/liked-tracks`, `GET /me/liked-tracks/ids`, `PUT`/`DELETE /me/liked-tracks/{track_id}`), `api/v1/router.py`, `tests/api/test_library_likes.py`.
-  - **M5.3–M5.6 *(Pending — Next Stage: M5.3)*:** `modules/playlists` (`M5.3`), `POST /playback/events` + `GET /me/recently-played` + `cleanup_play_events.py` (`M5.4`), frontend library/playlist/history views & player telemetry (`M5.5`), and Playwright `library.spec.ts` (`M5.6`).
+  - **M5.3 *(Complete & Published)*:** `b520296`..`58afb53afd6c1c05433259258d42d523f1dd2728` — `modules/playlists/*` (CRUD, visibility, membership, safe positive-offset reordering), `tests/unit/test_playlists_schemas.py`, `tests/integration/test_playlists_service.py`, `tests/api/test_playlists.py`.
+  - **M5.4 *(Complete & Published)*:** `bd1749d`..`775e495585dff971070640c3544356bf2f525210` (CI run `50895856105`, all 4 jobs passed) — 7-limiter config/rate limiting, `modules/playback/*` (`POST /playback/events`, `GET /me/recently-played`), `scripts/cleanup_play_events.py`, and unit/integration/API tests.
+  - **M5.5–M5.6 *(Pending — M5.5 Not Started)*:** frontend library/playlist/history views & player telemetry (`M5.5`, Slices A–E planned), and Playwright `library.spec.ts` (`M5.6`).
 - **Objective:** Enable authenticated listeners to like tracks, manage ordered playlists with positive-offset transactions, and view best-effort recently played history.
 - **Scope:**
   - Alembic migration `0004_library_playlists_history.py` (`revision = "0004"`, `down_revision = "0003"`) for `playlists` (MVP omits `cover_key`), `playlist_tracks` (`CHECK (position >= 0)`, `UNIQUE(playlist_id, position)`), `liked_tracks`, and `play_events` (`UNIQUE(user_id, idempotency_key)`, `CHECK (played_ms >= 0)`, `created_at` authoritative timestamp; MVP omits `ended_at`).

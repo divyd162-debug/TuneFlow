@@ -4,8 +4,10 @@
 - **Published M5.2 Feature Commit:** `main` @ `13e009e346f59086961cae6c3b480eb9d46fc2f6` (`feat(library): add liked-tracks API and tests`)
 - **Pre-Stage-0 Repository Audit Baseline:** `main` @ `f4e9190236274b177daf5a2ac099225991cf17a8` (CI run `50101948258`, `success` across all 4 jobs)
 - **Published M5.3 Implementation Baseline:** `3c1b65e6228e86c4a90f28cc611ec7b524672b2d` (`docs(m5): finalize M5.3 architecture and implementation plan`; CI run `50328154628`, `success` across all 4 jobs)
-- **Status:** In Progress (`M5.1` & `M5.2` Complete & Published; `M5.3` Stage 0 Spec Reconciliation Complete, Published & CI-Verified; `M5.3` Implementation Pending — Next Implementation Stage; `M5.4`–`M5.6` Implementation Pending)
-- **Baseline & Stage 0 Finalization Note:** `13e009e346f59086961cae6c3b480eb9d46fc2f6` is the historical published M5.2 feature commit, and `f4e9190236274b177daf5a2ac099225991cf17a8` is the earlier pre-Stage-0 repository audit baseline (incorporating the three pre-`M5.3` audit commits `3b5a9a13024124139b696af399ccf38c0a8c73db`, `aab77ea2ada749c9ff5e257f32c1ff65bfa656aa`, and `f4e9190236274b177daf5a2ac099225991cf17a8`, verified by CI run `50101948258`). Stage 0 documentation changes were published in commit `3c1b65e6228e86c4a90f28cc611ec7b524672b2d` (parent `f4e9190236274b177daf5a2ac099225991cf17a8`), verified synchronized with `origin/main`, and passed GitHub Actions CI run `50328154628` across all four jobs (`Frontend Typecheck, Test & Build`, `Backend Lint, Typecheck & Tests`, `Real-Browser Playwright E2E`, and `Separate-Subdomain Auth & Playback E2E`). [m5-architecture.md](m5-architecture.md) and this document contain the approved M5.3 technical contract; no M5.3 application implementation has started.
+- **Published M5.3 Feature Commit:** `58afb53afd6c1c05433259258d42d523f1dd2728` (`feat(playlists): add playlist API endpoints and tests`)
+- **Published M5.4 Feature Commit (Verified Baseline):** `775e495585dff971070640c3544356bf2f525210` (`chore(playback): add event retention cleanup CLI`; CI run `50895856105`, `success` across all 4 jobs)
+- **Status:** In Progress (`M5.1`–`M5.4` Complete & Published; `M5.5` Planning & Design Reconciliation Complete — Not Started; `M5.6` Pending)
+- **Baseline & Stage 0 Finalization Note:** `13e009e346f59086961cae6c3b480eb9d46fc2f6` is the historical published M5.2 feature commit, and `f4e9190236274b177daf5a2ac099225991cf17a8` is the earlier pre-Stage-0 repository audit baseline (incorporating the three pre-`M5.3` audit commits `3b5a9a13024124139b696af399ccf38c0a8c73db`, `aab77ea2ada749c9ff5e257f32c1ff65bfa656aa`, and `f4e9190236274b177daf5a2ac099225991cf17a8`, verified by CI run `50101948258`). Stage 0 documentation changes were published in commit `3c1b65e6228e86c4a90f28cc611ec7b524672b2d` (parent `f4e9190236274b177daf5a2ac099225991cf17a8`), verified synchronized with `origin/main`, and passed GitHub Actions CI run `50328154628` across all four jobs (`Frontend Typecheck, Test & Build`, `Backend Lint, Typecheck & Tests`, `Real-Browser Playwright E2E`, and `Separate-Subdomain Auth & Playback E2E`). M5.3 (`modules/playlists`, `b520296`..`58afb53afd6c1c05433259258d42d523f1dd2728`) and M5.4 (`modules/playback` + `scripts/cleanup_play_events.py`, `bd1749d`..`775e495585dff971070640c3544356bf2f525210`, CI run `50895856105`) are complete and published. M5.5 has not started.
 - **Architecture Spec:** [m5-architecture.md](m5-architecture.md)
 - **References:**
 - [Implementation Roadmap](implementation-roadmap.md)
@@ -68,14 +70,19 @@ Distinguishes the historical published **M5.2** feature commit (`13e009e346f5908
 | **`playlist_tracks.added_by`** | Resolved | **Keep nullable `UUID` (`ON DELETE SET NULL`)** | Aligns with `architecture-review.md` §6.1; populated with `current_user.id` in M5 without needing a future breaking migration. |
 | **Private playlist non-owner response** | Resolved | **`404 playlist_not_found`** | Non-disclosing (identical to missing UUID). Public playlist non-owner writes return `403 playlist_forbidden`. |
 | **Playlist overflow policy** | Resolved | **`409 playlist_position_space_exhausted`** | Query raw `MAX(position)` (`int \| None`), compute `next_pos` / `max_pos + 1` in Python, and reject `> 1_073_741_823` (`(INT4_MAX - 1) // 2`) before reorder or append. |
-| **M5.3 endpoint response contracts (`M5.3-03`)** | Resolved in Published Stage 0 Spec (`3c1b65e`; Pending M5.3 Impl) | **Explicit schemas per endpoint** | `POST /playlists` (`201 PlaylistDetail`, `tracks: []`), `GET /me/playlists` (`200 PaginatedResponse[PlaylistSummary]`), `GET /playlists/{id}` (`200 PlaylistDetail`), `PATCH /playlists/{id}` (`200 PlaylistDetail`), `POST /playlists/{id}/tracks` (`201 PlaylistTrackItem`), `PUT /playlists/{id}/tracks/order` (`200 PlaylistDetail`), `DELETE` routes (`204 No Content`). |
-| **`PATCH` validation semantics (`M5.3-04`)** | Resolved in Published Stage 0 Spec (`3c1b65e`; Pending M5.3 Impl) | **Reject `{}` & explicit non-null nulls (`422`)** | `PlaylistUpdateRequest` declares `name` and `visibility` non-nullable so explicit `{"name": null}` and `{"visibility": null}` are rejected by Pydantic field validation (`422`); `@field_validator("description", mode="before")` normalizes `None`/`""`/`"   "` to `None` and strips outer whitespace before field-level `max_length=1000` (allowing raw inputs `> 1000` whose stripped value is `<= 1000`); and `@model_validator(mode="after")` uses `model_fields_set` to reject empty `{}` payloads (`422`). |
-| **M5.3 transaction handling (`M5.3-01`)** | Resolved in Published Stage 0 Spec (`3c1b65e`; Pending M5.3 Impl) | **`LibraryService` `commit()` / `rollback()` pattern** | Reuse autobegun request `AsyncSession` (`AuthService.resolve_session`); never blindly call `self._db.begin()` or open a second session; roll back before business `AppError`s after row locks and on DB errors. |
-| **Playlist track capacity & visible count** | Resolved in Published Stage 0 Spec (`3c1b65e`; Pending M5.3 Impl) | **Physical slots vs published display** | `MAX_PLAYLIST_TRACKS = 500` caps total physical `playlist_tracks` rows (positive `>= 1` `Settings` validator, no extra config upper bound; `MAX_SAFE_PLAYLIST_POSITION` remains authoritative for append/reorder); `track_count` in summaries/details counts only `Track.status == "published"`; `PlaylistDetail.tracks` returns actual DB `position ASC`. |
+| **M5.3 endpoint response contracts (`M5.3-03`)** | Resolved & Implemented (`58afb53`) | **Explicit schemas per endpoint** | `POST /playlists` (`201 PlaylistDetail`, `tracks: []`), `GET /me/playlists` (`200 PaginatedResponse[PlaylistSummary]`), `GET /playlists/{id}` (`200 PlaylistDetail`), `PATCH /playlists/{id}` (`200 PlaylistDetail`), `POST /playlists/{id}/tracks` (`201 PlaylistTrackItem`), `PUT /playlists/{id}/tracks/order` (`200 PlaylistDetail`), `DELETE` routes (`204 No Content`). |
+| **`PATCH` validation semantics (`M5.3-04`)** | Resolved & Implemented (`58afb53`) | **Reject `{}` & explicit non-null nulls (`422`)** | `PlaylistUpdateRequest` declares `name` and `visibility` non-nullable so explicit `{"name": null}` and `{"visibility": null}` are rejected by Pydantic field validation (`422`); `@field_validator("description", mode="before")` normalizes `None`/`""`/`"   "` to `None` and strips outer whitespace before field-level `max_length=1000` (allowing raw inputs `> 1000` whose stripped value is `<= 1000`); and `@model_validator(mode="after")` uses `model_fields_set` to reject empty `{}` payloads (`422`). |
+| **M5.3 transaction handling (`M5.3-01`)** | Resolved & Implemented (`58afb53`) | **`LibraryService` `commit()` / `rollback()` pattern** | Reuse autobegun request `AsyncSession` (`AuthService.resolve_session`); never blindly call `self._db.begin()` or open a second session; roll back before business `AppError`s after row locks and on DB errors. |
+| **Playlist track capacity & visible count** | Resolved & Implemented (`58afb53`) | **Physical slots vs published display** | `MAX_PLAYLIST_TRACKS = 500` caps total physical `playlist_tracks` rows (positive `>= 1` `Settings` validator, no extra config upper bound; `MAX_SAFE_PLAYLIST_POSITION` remains authoritative for append/reorder); `track_count` in summaries/details counts only `Track.status == "published"`; `PlaylistDetail.tracks` returns actual DB `position ASC`. |
 | **`GET /me/liked-tracks/ids`** | Resolved | **Include lightweight ID endpoint (`track_id ASC`)** | Enables `TrackRow` heart buttons across Home, Search, Album, Artist, Playlist, and Recently Played without fetching full paginated pages; ordered by ascending UUID (`LikedTrack.track_id.asc()`) for deterministic responses and tests. |
 | **`GET /me/recently-played` duplicates** | Resolved | **Collapse to latest play per `track_id`** | Raw rows stay in `play_events` for analytics; UI shows distinct tracks ordered by server `created_at DESC, id DESC`. |
 | **Like & playlist cache strategy** | Resolved | **Invalidation-based + `setQueryData` from responses** | Simpler and race-free on `401`/`403`/`404`/`409` vs optimistic rollback; buttons disabled while `isPending`. |
 | **Playlist reorder UX** | Resolved | **Move Up / Move Down buttons per track** | Keyboard-accessible, ARIA-friendly, and deterministic in Playwright vs HTML5 drag-and-drop. |
+| **M5.5 playback source semantics** | Resolved (Preflight Design Decision) | **Preserve originating context across queue** | Originating view (e.g., `"playlist"`, `"album"`, `"liked"`) persists through Next/Previous queue advancement; use `"queue"` for independently constructed queues without a more meaningful context; `"player"` is the fallback. |
+| **M5.5 `TrackRow` liked-state fetching** | Resolved (Preflight Design Decision) | **Shared auth + single shared `likedIds` query** | Reuse shared `useAuthQuery()` and one shared `libraryQueryKeys.likedIds` TanStack Query enabled only when authenticated; never fetch per `TrackRow`; anonymous browsing issues zero `/me/*` requests. |
+| **M5.5 anonymous `player.spec.ts` Test 6** | Resolved (Preflight Design Decision) | **Update navigation target to `/search`** | Once `/library` becomes protected in Slice D, update anonymous Test 6 from `/library` to `/search` while preserving the existing audio-persistence assertions (`sameElement`, `!s.paused && s.currentTime > t0`). |
+| **M5.5 Add-to-Playlist pagination** | Resolved (Preflight Design Decision) | **Initial `page_size=50` + load more** | Fetch up to 50 playlists lazily on open and allow loading additional pages when `total > loaded`; never silently omit playlists beyond page 1. |
+| **M5.5 playlist deletion confirmation** | Resolved (Preflight Design Decision) | **Accessible inline or dialog confirmation** | Use an accessible inline two-step confirmation or accessible dialog; do not depend on `window.confirm`. |
 | **Operational limits (`Settings`)** | Tunable defaults | `MAX_PLAYLISTS_PER_USER=100`, `MAX_PLAYLIST_TRACKS=500`, `PLAYBACK_EVENTS_RATE_LIMIT=30` (`/60s` per user), `PLAY_EVENTS_RETENTION_DAYS=90` | Exposed in `core/config.py` so tuning requires zero schema changes; existing M4 rate-limit settings remain unchanged. |
 
 ---
@@ -186,10 +193,11 @@ Execute strictly one stage at a time. Each stage ends with passing checks, clean
 
 ---
 
-### Stage M5.3 — Playlist CRUD, Visibility, Membership & Safe Reordering (`modules/playlists`) *(Stage 0 Published @ `3c1b65e`; Implementation Pending — Next Stage)*
+### Stage M5.3 — Playlist CRUD, Visibility, Membership & Safe Reordering (`modules/playlists`) *(Completed & Published @ `58afb53`)*
+- **Status:** **Completed & Published** (`b520296`..`58afb53afd6c1c05433259258d42d523f1dd2728`).
 - **Objective:** Implement playlist CRUD, private/public UUID-URL visibility enforcement, track membership management, and transaction-safe positive-offset track reordering.
 - **Dependencies:** M5.1 (`playlists`, `playlist_tracks`), M4 (`auth/dependencies.py`), M1 (`catalog/repository.py`, `catalog/service.py`).
-- **Stage 0 Specification Blockers Status:** `M5.3-01` (request-scoped `AsyncSession` `commit()`/`rollback()`), `M5.3-02` (playlist lock & authz before track lookup), `M5.3-03` (explicit endpoint response models), and `M5.3-04` (`PATCH` null/empty validation) are **resolved in the published Stage 0 specification** (`docs/m5-architecture.md` & this plan, commit `3c1b65e6228e86c4a90f28cc611ec7b524672b2d`) and **pending M5.3 implementation**.
+- **Stage 0 Specification Blockers Status:** `M5.3-01` (request-scoped `AsyncSession` `commit()`/`rollback()`), `M5.3-02` (playlist lock & authz before track lookup), `M5.3-03` (explicit endpoint response models), and `M5.3-04` (`PATCH` null/empty validation) were specified in commit `3c1b65e6228e86c4a90f28cc611ec7b524672b2d` and implemented in M5.3 (`b520296`..`58afb53afd6c1c05433259258d42d523f1dd2728`).
 - **Files / Modules Affected:**
   - Update `backend/app/core/config.py` (add `max_playlists_per_user: int = 100`, `max_playlist_tracks: int = 500` with `>= 1` positive validators and no extra upper bound on `max_playlist_tracks` — service-layer `MAX_SAFE_PLAYLIST_POSITION` checks remain authoritative for safe append/reorder positions)
   - Create `backend/app/modules/playlists/__init__.py`
@@ -257,7 +265,8 @@ Execute strictly one stage at a time. Each stage ends with passing checks, clean
 
 ---
 
-### Stage M5.4 — Playback Events & Recently Played Backend (`modules/playback`)
+### Stage M5.4 — Playback Events & Recently Played Backend (`modules/playback`) *(Completed & Published @ `775e495`)*
+- **Status:** **Completed & Published** (`bd1749d`..`775e495585dff971070640c3544356bf2f525210`; CI run `50895856105` green across all 4 jobs).
 - **Objective:** Extend `modules/playback` with `POST /playback/events` (bounded untrusted telemetry + `(user_id, idempotency_key)` deduplication) and `GET /me/recently-played` (collapsed latest occurrence per track), plus a bounded retention cleanup script, without altering `POST /tracks/{id}/playback-url`.
 - **Dependencies:** M5.1 (`play_events`), M2 (`modules/playback`), M4 (`auth/dependencies.py`, `core/rate_limit.py`).
 - **Files / Modules Affected:**
@@ -301,52 +310,66 @@ Execute strictly one stage at a time. Each stage ends with passing checks, clean
 
 ---
 
-### Stage M5.5 — Frontend Library, Likes, Playlists & History
-- **Objective:** Build `/library`, `/liked`, `/recently-played`, and `/playlist/:playlistId` views, integrate like/add-to-playlist actions on `TrackRow`, wire `useAudioController` active-segment play-event reporting, update `AppShell`/`routes.tsx`, and update `clearAuthState`.
-- **Dependencies:** M5.2, M5.3, M5.4 backend APIs; M4 frontend auth (`client.ts`, `auth.ts`, `ProtectedRoute.tsx`).
+### Stage M5.5 — Frontend Library, Likes, Playlists & History *(Planning Complete — Not Started)*
+- **Status:** **Pending / Not Started** (preflight and design reconciliation completed against baseline `775e495585dff971070640c3544356bf2f525210`).
+- **Objective:** Build `/library`, `/liked`, `/recently-played`, and `/playlist/:playlistId` views, integrate like/add-to-playlist actions on `TrackRow`, wire `useAudioController` active-segment play-event reporting, update `AppShell`/`routes.tsx`, and harden `clearAuthState` / `completeAuthSessionTransition` (plus stale-`401` handling if required).
+- **Dependencies:** M5.2, M5.3 (`58afb53`), M5.4 (`775e495`) backend APIs; M4 frontend auth (`client.ts`, `auth.ts`, `ProtectedRoute.tsx`).
+- **Approved Five-Slice Implementation Sequence (execute strictly in order):**
+  1. **Slice A — API clients, query keys, auth cache privacy, threshold helper:**
+     - Create `frontend/src/shared/api/library.ts` (exact §7.2 `libraryQueryKeys`, reusing `PaginatedResponse<T>` from `search.ts`, zero circular import with `auth.ts`, bodyless `PUT`/`DELETE` passing `undefined`, **forwarding TanStack Query's `AbortSignal`** on every private library query).
+     - Update `frontend/src/shared/api/playback.ts` (`recordPlayEvent(payload, signal)` forwarding `AbortSignal` to `apiPost`, `computePlayThresholdMs`, keeping `requestPlaybackUrl` with `skipCsrf: true` unchanged).
+     - Update `frontend/src/shared/api/auth.ts` (`clearAuthState` & `completeAuthSessionTransition`): **cancel in-flight `["library"]` queries before** removing `likedIds`, `likedTracks`, `playlists.mine`, `recentlyPlayed`, and non-public `playlists.detail` entries, then `resetQueries({ queryKey: ["library", "playlists", "detail"] })`; add a session-generation or equivalent guard if cancellation alone cannot prevent late responses from repopulating private cache. Keep zero auth/CSRF tokens in `localStorage`/`sessionStorage`.
+     - **Mandatory stale-`401` investigation (`client.ts`):** Inspect `frontend/src/shared/api/client.ts` and `registerAuthUnauthenticatedHandler` to verify whether a request initiated by User A returning `401` after User B authenticates can clear User B's CSRF/session cache. Do not assume `AbortController` alone solves this race; if `client.ts` cannot prevent it, include the smallest necessary `client.ts` guard and tests in Slice A.
+     - Tests: `frontend/src/shared/api/library.test.tsx` + updated `frontend/src/shared/api/auth.test.tsx` (and `client.test.ts` if `client.ts` changes).
+  2. **Slice B — Playback source context and event telemetry:**
+     - Update `frontend/src/stores/playerStore.ts` to track optional `PlayEventSource | null` (`playTrack(track, queue?, source?)`), **preserving originating context across Next/Previous queue advancement**, using `"queue"` for independently constructed queues without a more meaningful context, and `"player"` as fallback.
+     - Update `frontend/src/features/player/useAudioController.ts` (user-bound `playSessionRef` with `userId` and `performance.now()` stopwatch excluding paused/buffering/seeking/error intervals and flushing on programmatic `isPlaying -> false`, safe `QueryClientContext` handling so `PlayerBar.test.tsx` stays safe, `Map<userId, Set<AbortController>>` tracking per-request controllers deleted in `finally`, aborting all controllers for `prevUserId` on logout/`401`/account switch while preserving independent pending requests across same-user track switches, frozen immutable payload snapshots, bounded `5xx`/network retries respecting `Retry-After` on `503` and never retrying `400`/`401`/`403`/`404`/`409`/`422`/`429`, `sessionKey` rotation on `repeatMode === "one"` loop, flush on track switch/ended/unmount, invalidating `recentlyPlayed` only if `activeAuthUserIdRef.current === snapshotUserId`).
+     - Tests: `frontend/src/features/player/useAudioController.events.test.tsx` + `playerStore.test.ts` updates.
+  3. **Slice C — Like and Add-to-Playlist actions:**
+     - Create `frontend/src/features/library/LikeTrackButton.tsx` & `AddToPlaylistMenu.tsx`.
+     - Reuse the shared `useAuthQuery()` query and **one shared `libraryQueryKeys.likedIds` query** enabled only when authenticated (never one liked-ID request per `TrackRow`; zero `/me/*` requests during anonymous catalog browsing).
+     - Add-to-Playlist loads playlists lazily on open with initial `page_size=50` and **supports fetching additional pages** whenever `total > loaded` (never silently omitting playlists beyond page 1).
+     - Update `frontend/src/features/catalog/TrackRow.tsx` (optional authenticated actions + `playSource` forwarded to `playTrack` + optional row-actions slot) and callers (`HomePage.tsx`, `AlbumPage.tsx`, `ArtistPage.tsx`, `SearchPage.tsx`), adjusting standalone unit-test `fetch` stubs as needed.
+     - Tests: component tests covering authenticated/anonymous rendering, pending-disabled states, `409` duplicate errors, multi-page playlist loading, and keyboard dismissal.
+  4. **Slice D — Library, Liked Tracks, Recently Played pages, routing and navigation:**
+     - Create `frontend/src/features/library/{LibraryPage,LikedTracksPage,RecentlyPlayedPage}.tsx` with loading skeletons, empty states, error/retry states, pagination, create-playlist form, and quick links to `/liked` and `/recently-played`.
+     - Update `frontend/src/app/routes.tsx` (wrap `/library`, `/liked`, `/recently-played` in `<ProtectedRoute>`).
+     - Update `frontend/src/app/AppShell.tsx` (desktop sidebar `Liked Tracks` & `Recently Played`; mobile header compact `Home`, `Search`, **`Library`** + auth controls; keep `<PlayerBar />` outside `<Outlet />`).
+     - Update `frontend/e2e/player.spec.ts` **Test 6** (anonymous navigation target changed from protected `/library` to `/search`, preserving the existing single-`<audio>` and active-playback persistence assertions without weakening the test).
+     - Tests: `LibraryPages.test.tsx` coverage for all 3 pages, `ProtectedRoute` redirects, and `AppShell` nav.
+  5. **Slice E — Playlist detail, editing, visibility, membership and accessible reordering:**
+     - Create `frontend/src/features/library/PlaylistDetailPage.tsx` and mount public/owner `/playlist/:playlistId` in `frontend/src/app/routes.tsx`.
+     - Gate mutating controls strictly on `is_owner === true`; non-disclosing not-found UI on `404`; send only changed fields on `PATCH` (never `{}` or explicit `name: null`/`visibility: null`; `description: null` clears description); handle `409 playlist_tracks_mismatch` / `playlist_tracks_changed` by refetching detail.
+     - Use **accessible inline two-step confirmation or accessible dialog** for playlist deletion (never `window.confirm`).
+     - Accessible Move Up / Move Down buttons operating on array indices (handling sparse DB `position` values) calling `PUT /playlists/{id}/tracks/order`.
+     - Tests: extend `LibraryPages.test.tsx` for anonymous public read, owner CRUD/visibility/delete/remove/reorder, `404`/`403`/`409`, logout & User A → User B cache privacy, and public `is_owner` refresh.
 - **Files / Modules Affected:**
-  - Create `frontend/src/shared/api/library.ts` (`libraryQueryKeys`, typed API functions & TanStack Query hooks for likes, playlists, and recently played)
-  - Update `frontend/src/shared/api/playback.ts` (add `recordPlayEvent(payload, signal)` forwarding `AbortSignal` to `apiPost` in `client.ts`—requiring zero changes to `client.ts`—and `computePlayThresholdMs`, keeping `requestPlaybackUrl` with `skipCsrf: true` unchanged)
-  - Update `frontend/src/shared/api/auth.ts` (`clearAuthState` and `completeAuthSessionTransition` purge user-specific `["library"]` queries—`likedIds`, `likedTracks`, `playlists.mine`, `recentlyPlayed`, non-public `playlists.detail`—and `resetQueries` on `["library", "playlists", "detail"]` so public playlist `is_owner` controls refresh cleanly on logout/`401`/identity change)
-  - Update `frontend/src/features/player/useAudioController.ts` (add user-bound `playSessionRef` with `userId` and `performance.now()` stopwatch excluding paused/buffering/seeking intervals, `Map<userId, Set<AbortController>>` tracking per-request controllers and deleting in `finally`, aborting all controllers for `prevUserId` on logout/`401`/account switch while preserving independent pending requests across same-user track switches, frozen immutable payload snapshots, bounded `5xx`/network retries respecting `Retry-After` on `503` and never retrying `400`/`401`/`403`/`404`/`409`/`422`/`429`, `sessionKey` rotation on `repeatMode === "one"` loop, and flush on track switch/ended/unmount)
-  - Create `frontend/src/features/library/LikeTrackButton.tsx` & `AddToPlaylistMenu.tsx` (or modal/popover)
-  - Create `frontend/src/features/library/LibraryPage.tsx` (owned playlists list, create playlist form, quick links to `/liked` and `/recently-played`)
-  - Create `frontend/src/features/library/LikedTracksPage.tsx` (paginated liked tracks with Play & Unlike)
-  - Create `frontend/src/features/library/PlaylistDetailPage.tsx` (public/private read handling, owner rename/description/visibility toggle/delete, remove track, accessible Move Up/Down reorder buttons, Play All)
-  - Create `frontend/src/features/library/RecentlyPlayedPage.tsx` (paginated collapsed history with played timestamp & Play)
-  - Update `frontend/src/features/catalog/TrackRow.tsx` (optional Like + Add-to-Playlist controls when authenticated, without breaking existing catalog/search tests)
-  - Update `frontend/src/app/AppShell.tsx` (sidebar links for Library, Liked Tracks, Recently Played; mobile nav refinement keeping `<PlayerBar />` mounted outside `<Outlet />`)
-  - Update `frontend/src/app/routes.tsx` (wrap `/library`, `/liked`, `/recently-played` in `<ProtectedRoute>`; mount public/owner `/playlist/:playlistId`)
-  - Create/Update Vitest suites: `frontend/src/features/library/LibraryPages.test.tsx`, `frontend/src/features/player/useAudioController.events.test.tsx`, `frontend/src/shared/api/library.test.tsx`
-- **Implementation Order:**
-  1. Implement `shared/api/library.ts`, update `shared/api/playback.ts` and `shared/api/auth.ts`.
-  2. Implement `useAudioController.ts` play-event stopwatch and unit-test pause/seek/repeat/track-switch/retry/anonymous-skip behavior thoroughly.
-  3. Build `LikeTrackButton`, `AddToPlaylistMenu`, `LibraryPage`, `LikedTracksPage`, `PlaylistDetailPage`, and `RecentlyPlayedPage` with loading skeletons, empty states, error/retry states, and responsive Tailwind layouts.
-  4. Integrate `TrackRow` actions, `AppShell` navigation, and `routes.tsx`.
-  5. Run `tsc --noEmit`, `eslint .`, `vitest run`, and `vite build`.
+  - Create `frontend/src/shared/api/library.ts`
+  - Update `frontend/src/shared/api/playback.ts`, `frontend/src/shared/api/auth.ts` (and minimal `frontend/src/shared/api/client.ts` change if Slice A's stale-`401` audit requires it)
+  - Update `frontend/src/stores/playerStore.ts` & `frontend/src/features/player/useAudioController.ts`
+  - Create `frontend/src/features/library/{LikeTrackButton,AddToPlaylistMenu,LibraryPage,LikedTracksPage,RecentlyPlayedPage,PlaylistDetailPage}.tsx`
+  - Update `frontend/src/features/catalog/TrackRow.tsx` (and `HomePage.tsx`, `AlbumPage.tsx`, `ArtistPage.tsx`, `SearchPage.tsx` for `playSource`), `frontend/src/app/AppShell.tsx`, `frontend/src/app/routes.tsx`, and `frontend/e2e/player.spec.ts` (Test 6 anonymous target `/library` -> `/search`)
+  - Create/Update Vitest suites: `frontend/src/shared/api/library.test.tsx`, `frontend/src/shared/api/auth.test.tsx` (and `client.test.ts` if changed), `frontend/src/features/player/useAudioController.events.test.tsx`, `frontend/src/stores/playerStore.test.ts`, `frontend/src/features/library/LibraryPages.test.tsx` (plus affected catalog/home/search test stubs)
+- **Implementation Order:** Execute strictly Slices A -> B -> C -> D -> E, running `tsc --noEmit`, `eslint .`, `vitest run`, and `vite build` after each slice (and verifying `player.spec.ts` when Slice D protects `/library`).
 - **Tests Required (Vitest + RTL):**
-  - Like/unlike toggle & cache invalidation (`["library", "likedIds"]`, `["library", "likedTracks"]`).
-  - `LibraryPage`, `LikedTracksPage`, `RecentlyPlayedPage`, `PlaylistDetailPage`: loading, empty, error/retry, and success states.
-  - `PlaylistDetailPage`: public anonymous view (read-only, no edit/reorder buttons), owner edit/visibility/delete/remove/Move-Up-Down reorder, `404`/`403` error states.
-  - `ProtectedRoute` redirects anonymous `/library`, `/liked`, `/recently-played` to `/login?next=...`.
-  - **Cache privacy & ownership refresh:**
-    - Owner viewing a private playlist -> logout (`clearAuthState`) -> verify previous private playlist contents are purged from cache and never rendered.
-    - User A viewing private playlist, likes, owned playlists, and history -> logout (or session switch) -> User B logs in -> verify User A's private playlist contents and library data never appear from cache.
-    - Public playlist ownership controls (`is_owner` edit/delete/reorder UI) refresh immediately on logout and on User A -> User B login (account-switch cache test).
+  - Like/unlike toggle & cache invalidation (`["library", "likedIds"]`, `["library", "likedTracks"]`), shared single `likedIds` query (never per-`TrackRow`), zero `/me/*` calls when anonymous.
+  - Add-to-Playlist lazy fetch (`page_size=50`) + pagination for `total > 50` + `409` error handling.
+  - `LibraryPage`, `LikedTracksPage`, `RecentlyPlayedPage`, `PlaylistDetailPage`: loading, empty, error/retry, pagination, and success states.
+  - `PlaylistDetailPage`: public anonymous view (read-only, no edit/reorder buttons), owner edit/visibility/accessible delete confirmation (no `window.confirm`)/remove/Move-Up-Down reorder (including sparse DB `position`), `404`/`403`/`409` error states.
+  - `ProtectedRoute` redirects anonymous `/library`, `/liked`, `/recently-played` to `/login?next=...`; `AppShell` renders mobile `Library` link.
+  - **Cache privacy, cancellation, stale-`401` & ownership refresh:**
+    - Private library queries forward TanStack Query's `AbortSignal`; logout/`401`/login transitions call `cancelQueries({ queryKey: ["library"] })` before removing private cache entries.
+    - Late in-flight User A response cannot repopulate private cache after logout or User A → User B transition (via cancellation plus session-generation guard if needed).
+    - Stale `401` from User A cannot clear User B's CSRF/session state after User B authenticates.
+    - Owner viewing a private playlist -> logout (`clearAuthState`) -> previous private playlist contents are purged and never rendered.
+    - User A viewing private playlist, likes, owned playlists, and history -> logout (or session switch) -> User B logs in -> User A's data never appears from cache; public playlist `is_owner` controls refresh immediately.
   - `useAudioController` play-event reporting:
-    - Excludes paused time and seek jumps; rotates `idempotency_key` on `repeatMode === "one"`.
+    - Excludes paused time and seek jumps; preserves originating `source` across queue advancement (`"queue"` fallback for independent queues, `"player"` default); rotates `idempotency_key` on `repeatMode === "one"`.
     - Freezes immutable payload snapshot (`track_id`, `idempotency_key`, `played_ms`, `started_at`, `source`) and sends exact same payload across retries.
     - **Retry policy:** Retries transient network errors and `5xx` (respecting `Retry-After` on `503 playback_service_busy`, aborting sleep on `signal`); never automatically retries `400`, `401`, `403`, `404`, `409`, `422`, or `429`.
-    - **Multi-request cancellation & identity binding:**
-      1. Track A event retry remains pending under User A.
-      2. User A switches to Track B, creating another pending event.
-      3. Both `AbortController`s are registered under User A in `Map<userId, Set<AbortController>>` (same-user track switch does not cancel Track A).
-      4. User A logs out.
-      5. Both User A requests are aborted and cleaned up.
-      6. User B logs in while Track B remains loaded.
-      7. Neither User A event is submitted under User B, and User A's accumulated ms does not carry over to User B.
+    - **Multi-request cancellation & identity binding:** Track A + Track B concurrent same-user pending requests stay alive across track switch; User A logout aborts both and carries `0 ms` to User B.
     - Skips reporting when anonymous and never interrupts audio on API error.
-  - Existing M1–M4 Vitest regression (`playerStore.test.ts`, `PlayerBar.test.tsx`, `CatalogPages.test.tsx`, `AuthPages.test.tsx`, `client.test.ts`).
+  - Existing M1–M4 Vitest regression (`playerStore.test.ts`, `PlayerBar.test.tsx`, `CatalogPages.test.tsx`, `HomePage.test.tsx`, `SearchPage.test.tsx`, `AuthPages.test.tsx`, `client.test.ts`).
 - **Acceptance Criteria:**
   - `npm run typecheck`, `npm run lint`, `npm test`, and `npm run build` pass with zero errors/warnings.
 - **Failure & Rollback Considerations:**
