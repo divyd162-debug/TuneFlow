@@ -195,9 +195,9 @@ test.describe("TuneFlow Real-Browser Audio Playback E2E", () => {
     await page.getByRole("link", { name: /Mira Solis/i }).first().click();
     await expect(page).toHaveURL(/\/artist\//);
 
-    // Artist -> Library
-    await page.getByRole("link", { name: /Library/i }).click();
-    await expect(page).toHaveURL(/\/library/);
+    // Artist -> Search (/library is protected by authentication)
+    await page.getByRole("link", { name: /^Search$/i }).click();
+    await expect(page).toHaveURL(/\/search/);
 
     const sameElement = await page.evaluate(() => {
       const audios = document.querySelectorAll("audio");

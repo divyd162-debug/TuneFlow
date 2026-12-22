@@ -1,6 +1,6 @@
 import { useContext } from "react";
 import { QueryClientContext } from "@tanstack/react-query";
-import { Disc3, Home, Library, LogIn, LogOut, Search, User, UserPlus } from "lucide-react";
+import { Clock, Disc3, Heart, Home, Library, LogIn, LogOut, Search, User, UserPlus } from "lucide-react";
 import { NavLink, Outlet } from "react-router-dom";
 import { ErrorBoundary } from "@/app/ErrorBoundary";
 import { PlayerBar } from "@/features/player/PlayerBar";
@@ -9,9 +9,14 @@ import { cn } from "@/shared/lib/utils";
 import { Button } from "@/shared/ui/Button";
 
 const navItems = [
-  { to: "/", label: "Home", icon: Home },
-  { to: "/search", label: "Search", icon: Search },
-  { to: "/library", label: "Library", icon: Library },
+  { to: "/", label: "Home", icon: Home, end: true },
+  { to: "/search", label: "Search", icon: Search, end: false },
+  { to: "/library", label: "Library", icon: Library, end: true },
+];
+
+const librarySubNavItems = [
+  { to: "/liked", label: "Liked Tracks", icon: Heart },
+  { to: "/recently-played", label: "Recently Played", icon: Clock },
 ];
 
 function AuthLinksFallback({ variant }: { variant: "sidebar" | "header" }) {
@@ -166,11 +171,11 @@ export function AppShell() {
           </div>
 
           <nav aria-label="Primary navigation" className="flex flex-col gap-1">
-            {navItems.map(({ to, label, icon: Icon }) => (
+            {navItems.map(({ to, label, icon: Icon, end }) => (
               <NavLink
                 key={to}
                 to={to}
-                end={to === "/"}
+                end={end}
                 className={({ isActive }) =>
                   cn(
                     "flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors",
@@ -184,6 +189,26 @@ export function AppShell() {
                 {label}
               </NavLink>
             ))}
+
+            <div className="mt-1 flex flex-col gap-1 pl-4">
+              {librarySubNavItems.map(({ to, label, icon: Icon }) => (
+                <NavLink
+                  key={to}
+                  to={to}
+                  className={({ isActive }) =>
+                    cn(
+                      "flex items-center gap-3 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors",
+                      isActive
+                        ? "bg-zinc-800 text-emerald-400"
+                        : "text-zinc-400 hover:bg-zinc-800/50 hover:text-zinc-100"
+                    )
+                  }
+                >
+                  <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  {label}
+                </NavLink>
+              ))}
+            </div>
           </nav>
 
           <nav aria-label="Account navigation" className="mt-auto border-t border-zinc-800/80 pt-4">
@@ -192,7 +217,7 @@ export function AppShell() {
         </aside>
 
         <div className="flex flex-1 flex-col overflow-y-auto">
-          <header className="flex items-center justify-between border-b border-zinc-800/80 px-6 py-4 md:hidden">
+          <header className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 px-4 py-3 md:hidden">
             <NavLink
               to="/"
               end
@@ -202,22 +227,28 @@ export function AppShell() {
               <span className="font-bold text-zinc-50">TuneFlow</span>
             </NavLink>
 
-            <div className="flex items-center gap-2">
-              <NavLink
-                to="/search"
-                aria-label="Search"
-                className={({ isActive }) =>
-                  cn(
-                    "flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400",
-                    isActive
-                      ? "bg-zinc-800 text-emerald-400"
-                      : "text-zinc-400 hover:bg-zinc-800/50 hover:text-zinc-100"
-                  )
-                }
-              >
-                <Search className="h-4 w-4" aria-hidden="true" />
-                <span>Search</span>
-              </NavLink>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <nav aria-label="Mobile navigation" className="flex items-center gap-1">
+                {navItems.map(({ to, label, icon: Icon, end }) => (
+                  <NavLink
+                    key={to}
+                    to={to}
+                    end={end}
+                    aria-label={label}
+                    className={({ isActive }) =>
+                      cn(
+                        "flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400",
+                        isActive
+                          ? "bg-zinc-800 text-emerald-400"
+                          : "text-zinc-400 hover:bg-zinc-800/50 hover:text-zinc-100"
+                      )
+                    }
+                  >
+                    <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{label}</span>
+                  </NavLink>
+                ))}
+              </nav>
               <AuthNavigation variant="header" />
             </div>
           </header>
