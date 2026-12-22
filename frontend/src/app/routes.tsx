@@ -9,6 +9,7 @@ import { ArtistPage } from "@/features/catalog/ArtistPage";
 import { HomePage } from "@/features/home/HomePage";
 import { LibraryPage } from "@/features/library/LibraryPage";
 import { LikedTracksPage } from "@/features/library/LikedTracksPage";
+import { PlaylistDetailPage } from "@/features/library/PlaylistDetailPage";
 import { RecentlyPlayedPage } from "@/features/library/RecentlyPlayedPage";
 import { SearchPage } from "@/features/search/SearchPage";
 
@@ -29,6 +30,7 @@ export function AppRoutes() {
         <Route path="/album/:albumId" element={<AlbumPage />} />
         <Route path="/artist/:artistId" element={<ArtistPage />} />
         <Route path="/search" element={<SearchPage />} />
+        <Route path="/playlist/:playlistId" element={<PlaylistDetailPage />} />
         <Route path="/login" element={<LoginPage />} />
         <Route path="/register" element={<RegisterPage />} />
         <Route element={<ProtectedRoute />}>

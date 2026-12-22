@@ -401,11 +401,11 @@ export function useMyPlaylistsQuery(page = 1, pageSize = 20, enabled = true) {
   });
 }
 
-export function usePlaylistDetailQuery(playlistId: string | undefined) {
+export function usePlaylistDetailQuery(playlistId: string | undefined, enabled = true) {
   return useQuery<PlaylistDetail, ApiClientError>({
     queryKey: libraryQueryKeys.playlistDetail(playlistId ?? ""),
     queryFn: ({ signal }) => fetchPlaylistDetail(playlistId!, signal),
-    enabled: Boolean(playlistId),
+    enabled: Boolean(playlistId) && enabled,
     retry: false,
   });
 }
