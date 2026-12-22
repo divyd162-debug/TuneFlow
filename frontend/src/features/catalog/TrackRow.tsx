@@ -1,6 +1,11 @@
+import type { ReactNode } from "react";
 import { Pause, Play } from "lucide-react";
 import { Link } from "react-router-dom";
+import { AddToPlaylistMenu } from "@/features/library/AddToPlaylistMenu";
+import { LikeTrackButton } from "@/features/library/LikeTrackButton";
+import { useAuthQuery } from "@/shared/api/auth";
 import { formatDuration, type TrackSummary } from "@/shared/api/catalog";
+import type { PlayEventSource } from "@/shared/api/playback";
 import { cn } from "@/shared/lib/utils";
 import { selectCurrentTrack, usePlayerStore } from "@/stores/playerStore";
 
@@ -8,11 +13,18 @@ export function TrackRow({
   track,
   showAlbum = true,
   queue,
+  playSource,
+  actions,
+  showLibraryActions = true,
 }: {
   track: TrackSummary;
   showAlbum?: boolean;
   queue?: TrackSummary[];
+  playSource?: PlayEventSource;
+  actions?: ReactNode;
+  showLibraryActions?: boolean;
 }) {
+  const { data: authUser } = useAuthQuery();
   const isCurrent = usePlayerStore((s) => selectCurrentTrack(s)?.id === track.id);
   const isTrackPlaying = usePlayerStore(
     (s) => s.isPlaying && selectCurrentTrack(s)?.id === track.id
@@ -24,7 +36,7 @@ export function TrackRow({
     if (isCurrent) {
       togglePlay();
     } else {
-      playTrack(track, queue);
+      playTrack(track, queue, playSource);
     }
   };
 
@@ -91,7 +103,18 @@ export function TrackRow({
         </div>
       </div>
 
-      <span className="font-mono text-xs text-zinc-400">{formatDuration(track.duration_ms)}</span>
+      <div className="flex items-center gap-1.5">
+        {actions}
+        {showLibraryActions && authUser ? (
+          <>
+            <LikeTrackButton trackId={track.id} trackTitle={track.title} />
+            <AddToPlaylistMenu trackId={track.id} trackTitle={track.title} />
+          </>
+        ) : null}
+        <span className="w-10 text-right font-mono text-xs text-zinc-400">
+          {formatDuration(track.duration_ms)}
+        </span>
+      </div>
     </div>
   );
 }

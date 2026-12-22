@@ -89,7 +89,7 @@ export function ArtistPage() {
         ) : (
           <div className="divide-y divide-zinc-800/60 rounded-xl border border-zinc-800/80 bg-zinc-900/30 p-2">
             {artist.tracks.map((track) => (
-              <TrackRow key={track.id} track={track} queue={artist.tracks} />
+              <TrackRow key={track.id} track={track} queue={artist.tracks} playSource="artist" />
             ))}
           </div>
         )}

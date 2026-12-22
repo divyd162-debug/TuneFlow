@@ -468,24 +468,33 @@ describe("SearchPage", () => {
     let resolveFirst!: (val: unknown) => void;
     let resolveSecond!: (val: unknown) => void;
 
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => makeSearchResponse({ query: "mira" }),
-      })
-      .mockImplementationOnce(
-        () =>
-          new Promise((resolve) => {
-            resolveFirst = resolve;
-          })
-      )
-      .mockImplementationOnce(
-        () =>
-          new Promise((resolve) => {
-            resolveSecond = resolve;
-          })
-      );
+    let searchCallCount = 0;
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      if (String(input).endsWith("/auth/me")) {
+        return Promise.resolve({
+          ok: false,
+          status: 401,
+          json: async () => ({
+            error: { code: "unauthenticated", message: "Anonymous", request_id: "auth-1" },
+          }),
+        });
+      }
+      searchCallCount += 1;
+      if (searchCallCount === 1) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => makeSearchResponse({ query: "mira" }),
+        });
+      }
+      if (searchCallCount === 2) {
+        return new Promise((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return new Promise((resolve) => {
+        resolveSecond = resolve;
+      });
+    });
     vi.stubGlobal("fetch", fetchMock);
 
     renderSearch(["/search?q=mira"]);

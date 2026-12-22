@@ -82,7 +82,7 @@ export function AlbumPage() {
             <div className="pt-2">
               <Button
                 type="button"
-                onClick={() => playTrack(album.tracks[0], album.tracks)}
+                onClick={() => playTrack(album.tracks[0], album.tracks, "album")}
                 aria-label={`Play album ${album.title}`}
                 className="gap-2"
               >
@@ -106,7 +106,13 @@ export function AlbumPage() {
         ) : (
           <div className="divide-y divide-zinc-800/60 rounded-xl border border-zinc-800/80 bg-zinc-900/30 p-2">
             {album.tracks.map((track) => (
-              <TrackRow key={track.id} track={track} showAlbum={false} queue={album.tracks} />
+              <TrackRow
+                key={track.id}
+                track={track}
+                showAlbum={false}
+                queue={album.tracks}
+                playSource="album"
+              />
             ))}
           </div>
         )}
