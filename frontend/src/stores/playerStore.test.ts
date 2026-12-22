@@ -124,4 +124,54 @@ describe("playerStore", () => {
     expect(usePlayerStore.getState().isMuted).toBe(false);
     expect(usePlayerStore.getState().volume).toBe(0.65);
   });
+
+  it("assigns, preserves, and resets playbackSource across queue navigation and URL refreshes", () => {
+    expect(usePlayerStore.getState().playbackSource).toBeNull();
+
+    // Explicit source preserved across next/previous/repeat/shuffle
+    usePlayerStore.getState().playTrack(tracks[0], tracks, "playlist");
+    expect(usePlayerStore.getState().playbackSource).toBe("playlist");
+
+    usePlayerStore.getState().next(false);
+    expect(selectCurrentTrack(usePlayerStore.getState())?.id).toBe("t2");
+    expect(usePlayerStore.getState().playbackSource).toBe("playlist");
+
+    usePlayerStore.getState().previous();
+    expect(selectCurrentTrack(usePlayerStore.getState())?.id).toBe("t1");
+    expect(usePlayerStore.getState().playbackSource).toBe("playlist");
+
+    // Shuffle and repeatMode=all preserve playbackSource
+    usePlayerStore.getState().toggleShuffle();
+    usePlayerStore.getState().cycleRepeat(); // off -> all
+    usePlayerStore.getState().next(true);
+    expect(usePlayerStore.getState().playbackSource).toBe("playlist");
+    usePlayerStore.getState().toggleShuffle();
+    usePlayerStore.getState().cycleRepeat(); // all -> one
+    usePlayerStore.getState().cycleRepeat(); // one -> off
+
+    // Playing another track already in the queue without source keeps originating context
+    usePlayerStore.getState().playTrack(tracks[2]);
+    expect(usePlayerStore.getState().playbackSource).toBe("playlist");
+
+    // Proactive URL refresh does not overwrite playbackSource
+    usePlayerStore.getState().setPlaybackUrl("http://localhost:8000/stream?sig=2", Date.now() + 60_000);
+    expect(usePlayerStore.getState().playbackSource).toBe("playlist");
+
+    // Independent queue without explicit source defaults to "queue"
+    usePlayerStore.getState().playTrack(tracks[1], tracks);
+    expect(usePlayerStore.getState().playbackSource).toBe("queue");
+
+    // Single track not in queue without explicit source falls back to "player"
+    const solo = makeTrack("solo-src", 5);
+    usePlayerStore.getState().playTrack(solo);
+    expect(usePlayerStore.getState().playbackSource).toBe("player");
+
+    // Provided queue that does not contain track falls back to "player"
+    usePlayerStore.getState().playTrack(makeTrack("outsider", 6), tracks);
+    expect(usePlayerStore.getState().playbackSource).toBe("player");
+
+    // Reset clears playbackSource
+    usePlayerStore.getState().reset();
+    expect(usePlayerStore.getState().playbackSource).toBeNull();
+  });
 });

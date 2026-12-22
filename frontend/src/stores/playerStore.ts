@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type { TrackSummary } from "@/shared/api/catalog";
+import type { PlayEventSource } from "@/shared/api/playback";
 
 export type PlaybackStatus = "idle" | "loading" | "playing" | "paused" | "error";
 export type RepeatMode = "off" | "all" | "one";
@@ -8,6 +9,8 @@ export type PlayerState = {
   queue: TrackSummary[];
   currentIndex: number;
   shuffleOrder: number[];
+  playbackSource: PlayEventSource | null;
+  playbackRequestId: number;
   playbackUrl: string | null;
   urlExpiresAt: number | null;
   isPlaying: boolean;
@@ -20,7 +23,11 @@ export type PlayerState = {
   shuffleEnabled: boolean;
   repeatMode: RepeatMode;
 
-  playTrack: (track: TrackSummary, queue?: TrackSummary[]) => void;
+  playTrack: (
+    track: TrackSummary,
+    queue?: TrackSummary[],
+    source?: PlayEventSource | null
+  ) => void;
   togglePlay: () => void;
   pause: () => void;
   next: (fromEnded?: boolean) => void;
@@ -79,6 +86,8 @@ const initialState = {
   queue: [] as TrackSummary[],
   currentIndex: -1,
   shuffleOrder: [] as number[],
+  playbackSource: null as PlayEventSource | null,
+  playbackRequestId: 0,
   playbackUrl: null as string | null,
   urlExpiresAt: null as number | null,
   isPlaying: false,
@@ -95,28 +104,33 @@ const initialState = {
 export const usePlayerStore = create<PlayerState>((set, get) => ({
   ...initialState,
 
-  playTrack: (track, providedQueue) => {
+  playTrack: (track, providedQueue, source) => {
     const state = get();
     let nextQueue: TrackSummary[];
     let nextIndex: number;
+    let nextPlaybackSource: PlayEventSource;
 
     if (providedQueue && providedQueue.length > 0) {
       nextQueue = providedQueue;
       const found = providedQueue.findIndex((item) => item.id === track.id);
       if (found >= 0) {
         nextIndex = found;
+        nextPlaybackSource = source ?? "queue";
       } else {
         nextQueue = [track];
         nextIndex = 0;
+        nextPlaybackSource = source ?? "player";
       }
     } else {
       const existingIndex = state.queue.findIndex((item) => item.id === track.id);
       if (existingIndex >= 0) {
         nextQueue = state.queue;
         nextIndex = existingIndex;
+        nextPlaybackSource = source ?? state.playbackSource ?? "player";
       } else {
         nextQueue = [track];
         nextIndex = 0;
+        nextPlaybackSource = source ?? "player";
       }
     }
 
@@ -128,6 +142,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       queue: nextQueue,
       currentIndex: nextIndex,
       shuffleOrder: nextShuffleOrder,
+      playbackSource: nextPlaybackSource,
+      playbackRequestId: state.playbackRequestId + 1,
       playbackUrl: null,
       urlExpiresAt: null,
       currentTime: 0,
@@ -203,6 +219,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     const nextTrack = state.queue[nextIndex];
     set({
       currentIndex: nextIndex,
+      playbackRequestId: state.playbackRequestId + 1,
       playbackUrl: null,
       urlExpiresAt: null,
       currentTime: 0,
@@ -239,6 +256,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     const prevTrack = state.queue[prevIndex];
     set({
       currentIndex: prevIndex,
+      playbackRequestId: state.playbackRequestId + 1,
       playbackUrl: null,
       urlExpiresAt: null,
       currentTime: 0,
